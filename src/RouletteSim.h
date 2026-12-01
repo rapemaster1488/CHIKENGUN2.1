@@ -68,8 +68,17 @@ struct Frame {
     bool  locked = false;     // шарик уже остановился
 };
 
+// Удар шарика: для звука и эффектов. События идут по возрастанию времени.
+struct Event {
+    enum Kind : uint8_t { PARTITION = 0, HOP = 1, BOUNCE = 2, LOCK = 3 };
+    float   t = 0.0f;       // момент, с
+    Kind    kind = PARTITION;
+    float   strength = 0.0f; // скорость удара (м/с для кольца, для лока — 1)
+};
+
 struct Track {
     std::vector<Frame> frames; // равномерно по времени, 1/120 с
+    std::vector<Event> events; // удары шарика: перегородки, отскоки, посадка
     float lockTime = 0.0f;     // момент остановки шарика
     float duration = 0.0f;     // полная длительность спина (с паузой)
     int   sector = 0;          // индекс лунки на колесе (0..36)
@@ -149,6 +158,7 @@ inline Track Simulate(Casino::Rng& rng) {
             hop += vz * kDt;
             if (hop <= 0.0) {
                 hop = 0.0;
+                if (std::fabs(vz) >= 0.15) tr.events.push_back({(float)t, Event::BOUNCE, (float)std::fabs(vz)});
                 vz = (std::fabs(vz) < 0.15) ? 0.0 : -kBounceE * vz;
             }
             y = pocketY + hop;
@@ -179,11 +189,13 @@ inline Track Simulate(Casino::Rng& rng) {
                 const double speed = std::fabs(wb - ww);
                 const double pJump = kJumpMax * std::max(0.0, std::min(1.0, 1.0 - speed / kJumpSpeed));
                 if (rng.Unit() >= pJump) {
+                    tr.events.push_back({(float)t, Event::PARTITION, (float)speed});
                     // Отскок от перегородки: отражаем шарик назад и теряем энергию.
                     const double boundary = (double)std::max(bPrev, bNow) * kStepDeg - 0.5 * kStepDeg;
                     A = W + (2.0 * boundary - rel);
                     wb = ww - (wb - ww) * kFretRestitution;
                 }
+                else tr.events.push_back({(float)t, Event::HOP, (float)speed});
                 // иначе — перескок в соседнюю лунку
             }
         }
@@ -197,6 +209,7 @@ inline Track Simulate(Casino::Rng& rng) {
                 snapFrom = lockPhi;
                 snapTo = (double)k * kStepDeg;
                 lockAt = t + kDt;
+                tr.events.push_back({(float)lockAt, Event::LOCK, 1.0f});
                 const long long idx = ((k % 37) + 37) % 37;
                 tr.sector = (int)idx;
                 tr.number = Casino::kEuropeanWheelOrder[idx];

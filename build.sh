@@ -244,6 +244,8 @@ if [ "$TESTS_ONLY" -eq 1 ]; then
     "$ROOT/build/test_combat_core${EXE_EXT}"
     "$CXX" -O2 -std=c++17 -Wall -Wextra -Werror -UNDEBUG "$ROOT/tests/test_roulette_sim.cpp" -o "$ROOT/build/test_roulette_sim${EXE_EXT}"
     "$ROOT/build/test_roulette_sim${EXE_EXT}"
+    "$CXX" -O2 -std=c++17 -Wall -Wextra -Werror -UNDEBUG -I"$ROOT/src" "$ROOT/tests/test_balance_ttk.cpp" -o "$ROOT/build/test_balance_ttk${EXE_EXT}"
+    "$ROOT/build/test_balance_ttk${EXE_EXT}"
     if [ "$OS_NAME" = "Linux" ]; then
         "$CXX" -O2 -std=c++17 -Wall -Wextra -Werror -UNDEBUG -I"$ROOT/tests/fake" \
             "$ROOT/tests/test_sdl_policy.cpp" -o "$ROOT/build/test_sdl_policy"

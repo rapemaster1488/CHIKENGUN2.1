@@ -130,7 +130,14 @@
 #include "Feel.h"
 #include "CombatCore.h"
 #include "CasinoRng.h"
+#include "GameBalance.h"
 #include "RouletteSim.h"
+
+// Общий генератор для косметики и игровых разбросов (вместо rand()).
+// Честность исходов казино живёт в собственных Rng (CasinoRng.h), здесь — не криптостойкий,
+// но равномерный и без смещения модуля. Сид — из энтропии ОС при старте.
+static Casino::Rng g_gameRng(Casino::EntropySeed());
+static int RandMod(int n) { return n <= 1 ? 0 : (int)g_gameRng.Below((uint32_t)n); }
 #include "BanyaUv.h"
 #include "MaterialTier.h"
 #include "ArcadeGames.h"
@@ -330,34 +337,26 @@ enum WeaponType {
     WEAPON_COUNT
 };
 
-struct WeaponDef {
-    const char* name;
-    float damage;
-    float fireRate;      // сек между выстрелами
-    int   magSize;
-    int   reserveMax;
-    float spread;        // радианы
-    float reloadTime;
-    int   pellets;       // дробь
+struct WeaponDef : Balance::WeaponStats {   // числа — в GameBalance.h
     Color tint;          // базовый цвет модели
 };
 
 static const WeaponDef WEAPON_DEFS[WEAPON_COUNT] = {
-    { "PISTOL",  34.0f, 0.22f, 12,  96, 0.012f, 1.4f, 1, Color(120,120,130) },
-    { "SMG",     18.0f, 0.075f, 30, 180, 0.030f, 2.0f, 1, Color( 90, 95,105) },
-    { "RIFLE",   26.0f, 0.10f, 30, 150, 0.018f, 2.4f, 1, Color( 70, 80, 70) },
+    { Balance::kWeapons[0], Color(120,120,130) },
+    { Balance::kWeapons[1], Color( 90, 95,105) },
+    { Balance::kWeapons[2], Color( 70, 80, 70) },
     // ДРОБОВИК: урон 12->16 за дробину (8*16=128 в упор), разброс 0.060->0.045 — живёт дольше на дистанции
-    { "SHOTGUN", 16.0f, 0.85f,  6,  48, 0.045f, 2.8f, 8, Color(100, 70, 40) },
-    { "SNIPER", 110.0f,1.20f,   5,  30, 0.002f, 3.2f, 1, Color( 60, 60, 66) },
-    { "MINIGUN", 14.0f, 0.045f, 120, 400, 0.045f, 4.2f, 1, Color(110, 85, 60) },
-    { "LAUNCHER",150.0f,1.50f,   4,  20, 0.020f, 3.6f, 1, Color( 70, 95, 70) },
-    { "RAILGUN",185.0f, 1.32f,   4,  24, 0.0008f,2.9f, 1, Color( 55,195,255) },
-    { "PLASMA",  56.0f, 0.19f,  20, 120, 0.013f, 2.1f, 1, Color( 45,240,155) },
+    { Balance::kWeapons[3], Color(100, 70, 40) },
+    { Balance::kWeapons[4], Color( 60, 60, 66) },
+    { Balance::kWeapons[5], Color(110, 85, 60) },
+    { Balance::kWeapons[6], Color( 70, 95, 70) },
+    { Balance::kWeapons[7], Color( 55,195,255) },
+    { Balance::kWeapons[8], Color( 45,240,155) },
     // Тяжёлые стволы: ARC — редкий crowd-control, CRYO — контроль темпа,
     // ION SAW — ближняя высокая скорострельность с падением урона на дистанции.
-    { "ARC CANNON",200.0f, 1.75f,  3,  18, 0.004f,3.6f, 1, Color(255,190, 45) },
-    { "CRYO LANCE", 72.0f, 0.62f,  8,  48, 0.010f,2.8f, 1, Color( 80,215,255) },
-    { "ION SAW",    86.0f, 0.30f,  24, 144, 0.022f,2.4f, 1, Color(255,105, 35) },
+    { Balance::kWeapons[9], Color(255,190, 45) },
+    { Balance::kWeapons[10], Color( 80,215,255) },
+    { Balance::kWeapons[11], Color(255,105, 35) },
 };
 
 struct SkinDef {
@@ -380,8 +379,11 @@ static const SkinDef SKIN_DEFS[] = {
     { "TOXIC BIO",    Color(155,255, 38), true,  0.24f, 0.68f, Color(195,255, 65) },
     { "OBSIDIAN 4K",  Color( 28, 30, 38), true,  0.10f, 0.82f, Color(255,195, 55) },
     { "SOLAR FLARE",  Color(255,108, 24), true,  0.19f, 0.86f, Color(255,215, 60) },
+    // Новые покрытия. Имена совпадают с каталогом SkinInventory.h (ГОЛУБЬ, ГОЙ).
+    { "ГОЛУБЬ",       Color(122,140,168), false, 0.42f, 0.12f, Color(200,215,240) },
+    { "ГОЙ",          Color(196,160,108), false, 0.34f, 0.62f, Color(255,228,170) },
 };
-constexpr int SKIN_COUNT = 10;
+constexpr int SKIN_COUNT = 12;
 
 struct WeaponState {
     int currentAmmo_;
@@ -1158,6 +1160,7 @@ private:
     // Честный RNG казино (xoshiro256**, сид из энтропии) и физическая траектория текущего спина.
     Casino::Rng casinoRng_;
     RouletteSim::Track casinoTrack_;
+    size_t casinoEventIdx_ = 0;   // следующий непроигранный удар шарика
     bool  casinoTrackValid_ = false;
     float casinoTrackBaseWheel_ = 0.0f;
     float casinoSlotAngle_[3] = { 300.0f, 60.0f, 240.0f };
@@ -1768,8 +1771,8 @@ public:
 
     void Start() override {
         // Инициализация случайных чисел
-        srand((unsigned int)time(nullptr));
         casinoRng_.Seed(Casino::EntropySeed());
+        g_gameRng.Seed(Casino::EntropySeed());
 
         // Фикс "Failed to add resource path 'Data'/'CoreData'".
         // Application уже добавил абсолютный путь Data/ (от exeDir или cwd).
@@ -2765,11 +2768,11 @@ private:
             Node* crate = scene_->CreateChild("Crate");
             crate->SetPosition(pos);
             crate->SetScale(Vector3(2.0f, 2.0f, 2.0f));
-            crate->SetRotation(Quaternion(0, (float)(rand() % 90 - 45), 0));
+            crate->SetRotation(Quaternion(0, (float)(RandMod(90) - 45), 0));
             StaticModel* cm = crate->CreateComponent<StaticModel>();
             cm->SetModel(boxModel_);
             SharedPtr<Material> tintedWood = MakeTinted(nullptr, nullptr,
-                Color(180 + (rand()%50), 140 + (rand()%40), 90 + (rand()%30)));
+                Color(180 + (RandMod(50)), 140 + (RandMod(40)), 90 + (RandMod(30))));
             cm->SetMaterial(hdCrate_ ? hdCrate_ : tintedWood.Get());
             AddBoxCollider(pos, Vector3(1.0f, 1.0f, 1.0f)); // Lite-коллайдер вместо Bullet
         }
@@ -2787,7 +2790,7 @@ private:
             Model* cylM = cache->GetResource<Model>("Models/Cylinder.mdl");
             bm2->SetModel(cylM ? cylM : boxModel_);
             SharedPtr<Material> barrelTint = MakeTinted(nullptr, nullptr,
-                Color(60 + (rand()%40), 90 + (rand()%60), 110 + (rand()%50)));
+                Color(60 + (RandMod(40)), 90 + (RandMod(60)), 110 + (RandMod(50))));
             bm2->SetMaterial(hdMetal_ ? hdMetal_ : barrelTint.Get());
             AddBoxCollider(bp, Vector3(0.55f, 0.9f, 0.55f)); // Lite-коллайдер вместо Bullet
         }
@@ -2825,7 +2828,7 @@ private:
             Node* crate2 = scene_->CreateChild("CrateStack");
             crate2->SetPosition(sp);
             crate2->SetScale(Vector3(1.4f, 1.4f, 1.4f));
-            crate2->SetRotation(Quaternion(0, (float)(rand() % 90), 0));
+            crate2->SetRotation(Quaternion(0, (float)(RandMod(90)), 0));
             StaticModel* cm2 = crate2->CreateComponent<StaticModel>();
             cm2->SetModel(boxModel_);
             cm2->SetMaterial(hdCrate_ ? hdCrate_ : stoneMaterial_);
@@ -3503,7 +3506,7 @@ private:
         // Физика для движущейся мишени: Lite-сфера + интеграция в UpdateMovingTargetsLite
         MovingTargetLite mt;
         mt.node_ = targetNode;
-        mt.vel_ = Vector3((float)(rand() % 5 - 2), 0, (float)(rand() % 5 - 2));
+        mt.vel_ = Vector3((float)(RandMod(5) - 2), 0, (float)(RandMod(5) - 2));
         mt.colliderIdx_ = AddSphereCollider(startPosition, 0.5f, Collision::MOVING_TARGET, targetNode);
         movingTargetsLite_.Push(mt);
 
@@ -4958,7 +4961,7 @@ private:
         FloatingDmg fd;
         fd.label_ = SharedPtr<Text>(t);
         fd.worldPos_ = worldPos;
-        fd.vel_ = Vector3(((rand() % 100) - 50) * 0.012f, 1.55f + (crit ? 0.5f : 0.0f), 0.0f);
+        fd.vel_ = Vector3(((RandMod(100)) - 50) * 0.012f, 1.55f + (crit ? 0.5f : 0.0f), 0.0f);
         fd.life_ = crit ? 1.05f : 0.75f;
         fd.maxLife_ = fd.life_;
         fd.crit_ = crit;
@@ -6225,15 +6228,15 @@ private:
                     rangeRespawnTimer_ += dt;
                     if (rangeRespawnTimer_ > 8.0f) {
                         rangeRespawnTimer_ = 0.0f;
-                        float rx = (float)(rand() % 30 - 15);
-                        float rz = (float)(rand() % 30 - 15);
+                        float rx = (float)(RandMod(30) - 15);
+                        float rz = (float)(RandMod(30) - 15);
                         // Держим мишень в кадре игрока и на уровне глаз, а не по
                         // случайному углу всей арены: раньше она могла появиться
                         // за спиной или внутри декора.
                         if (cameraNode_) {
                             Vector3 fwd = cameraNode_->GetWorldDirection();
-                            float ang = atan2f(fwd.x_, fwd.z_) + ((float)(rand() % 120 - 60)) * 0.01745329f;
-                            float dist = 9.0f + (float)(rand() % 8);
+                            float ang = atan2f(fwd.x_, fwd.z_) + ((float)(RandMod(120) - 60)) * 0.01745329f;
+                            float dist = 9.0f + (float)(RandMod(8));
                             Vector3 base = cameraNode_->GetPosition();
                             rx = base.x_ + sinf(ang) * dist;
                             rz = base.z_ + cosf(ang) * dist;
@@ -7290,11 +7293,11 @@ private:
             for (int i = 0; i < kCount; ++i) {
                 WeatherMote m;
                 m.node_ = scene_->CreateChild("WeatherMote", LOCAL);
-                m.offset_ = Vector3((float)(rand() % 320 - 160) * 0.1f,
-                                    (float)(rand() % 140) * 0.1f - 2.0f,
-                                    (float)(rand() % 320 - 160) * 0.1f);
-                m.speed_ = 2.2f + (float)(rand() % 30) * 0.1f;
-                m.phase_ = (float)(rand() % 628) * 0.01f;
+                m.offset_ = Vector3((float)(RandMod(320) - 160) * 0.1f,
+                                    (float)(RandMod(140)) * 0.1f - 2.0f,
+                                    (float)(RandMod(320) - 160) * 0.1f);
+                m.speed_ = 2.2f + (float)(RandMod(30)) * 0.1f;
+                m.phase_ = (float)(RandMod(628)) * 0.01f;
                 if (atmosphereIdx_ == 1) m.node_->SetScale(Vector3(0.025f, 0.42f, 0.025f));
                 else                     m.node_->SetScale(Vector3(0.055f, 0.055f, 0.055f));
                 StaticModel* sm = m.node_->CreateComponent<StaticModel>();
@@ -7785,8 +7788,8 @@ private:
 
     // === Квантовый Рельсотрон [8]: прошивает ВСЕХ врагов, мишени и бочки насквозь! ===
     bool PerformRailgunPierce(float damage, float spread) {
-        Quaternion spreadRot(pitch_ + ((float)(rand() % 200 - 100) / 1000.0f) * spread * 57.3f,
-                             yaw_   + ((float)(rand() % 200 - 100) / 1000.0f) * spread * 57.3f, 0.0f);
+        Quaternion spreadRot(pitch_ + ((float)(RandMod(200) - 100) / 1000.0f) * spread * 57.3f,
+                             yaw_   + ((float)(RandMod(200) - 100) / 1000.0f) * spread * 57.3f, 0.0f);
         Vector3 dir = (spreadRot * Vector3::FORWARD).Normalized();
         Vector3 startPos = cameraNode_->GetPosition();
 
@@ -7850,8 +7853,8 @@ private:
     // === Плазменный Яйцемёт [9]: рикошетные сгустки биоплазмы с AoE взрывом ===
     void SpawnPlasmaBolt(float damage, float spread) {
         if (!plasmaOrbMat_) plasmaOrbMat_ = MakeHDRGlow(Color(0.20f, 2.8f, 1.45f, 1.0f));
-        float rx = ((float)(rand() % 1000 - 500) / 1000.0f) * spread * (isAiming_ ? 0.35f : 1.0f);
-        float ry = ((float)(rand() % 1000 - 500) / 1000.0f) * spread * (isAiming_ ? 0.35f : 1.0f);
+        float rx = ((float)(RandMod(1000) - 500) / 1000.0f) * spread * (isAiming_ ? 0.35f : 1.0f);
+        float ry = ((float)(RandMod(1000) - 500) / 1000.0f) * spread * (isAiming_ ? 0.35f : 1.0f);
         Quaternion rot(pitch_ + ry * 57.3f, yaw_ + rx * 57.3f, 0.0f);
         Vector3 dir = (rot * Vector3::FORWARD).Normalized();
         Vector3 start = cameraNode_->GetPosition() + dir * 0.65f + Vector3(0, -0.08f, 0);
@@ -7932,8 +7935,8 @@ private:
         if (isCrouching_) spreadAngle *= 0.7f;
         if (laserOn_) spreadAngle *= 0.78f;
         if (!onGround_) spreadAngle *= 1.6f;
-        float randomX = (float)(rand() % 1000 - 500) / 1000.0f * spreadAngle;
-        float randomY = (float)(rand() % 1000 - 500) / 1000.0f * spreadAngle;
+        float randomX = (float)(RandMod(1000) - 500) / 1000.0f * spreadAngle;
+        float randomY = (float)(RandMod(1000) - 500) / 1000.0f * spreadAngle;
         
         Quaternion spreadRot(pitch_ + randomY * 57.3f, yaw_ + randomX * 57.3f, 0.0f);
         Vector3 shootDirection = spreadRot * Vector3(0.0f, 0.0f, 1.0f);
@@ -8300,7 +8303,7 @@ private:
     }
 
     void PlayCluck(const Vector3& pos, float gain = 0.45f) {
-        Sound* s = cluckSounds_[rand() % 2];
+        Sound* s = cluckSounds_[RandMod(2)];
         PlaySfx3D(pos, s, gain);
     }
 
@@ -8320,7 +8323,7 @@ private:
         DebrisData d;
         d.node_ = c;
         d.pos_ = muzzle;
-        d.vel_ = right * (2.0f + (float)(rand() % 20) / 10.0f) + Vector3(0, 2.6f, 0);
+        d.vel_ = right * (2.0f + (float)(RandMod(20)) / 10.0f) + Vector3(0, 2.6f, 0);
         d.spin_ = Vector3(12.0f, 8.0f, 16.0f);
         d.ttl_ = 1.6f;
         AddDebris(d);
@@ -8331,7 +8334,7 @@ private:
         Sound* s = shootSounds_[currentWeapon_];
         if (!s) return;
         // Вариация высоты/громкости — выстрелы не звучат клонами
-        float gainVar = Max(0.4f, Min(1.0f, 0.85f + (rand() % 100 - 50) / 300.0f)) * SfxGain(1.0f);
+        float gainVar = Max(0.4f, Min(1.0f, 0.85f + (RandMod(100) - 50) / 300.0f)) * SfxGain(1.0f);
         soundSource_->SetGain(gainVar);
         soundSource_->Play(s);
     }
@@ -8405,7 +8408,7 @@ private:
             "СОВЕТ: V — удар кибер-крылом вблизи, L — 3D лазер, G — граната-клёцка.",
             "СОВЕТ: F8 переключает атмосферу 4K — от золотого заката до кровавого затмения."
         };
-        if (!preserveTip) loadingTipIdx_ = rand() % 6;
+        if (!preserveTip) loadingTipIdx_ = RandMod(6);
 
         loadingPanel_ = root->CreateChild<UIElement>("LoadingPanel");
         loadingPanel_->SetSize(sw, sh);
@@ -9305,10 +9308,10 @@ private:
         PlayUISound();
     }
 
-    // Надеть скин оружия из инвентаря. Индекс совпадает с SKIN_DEFS:
-    // каталог начинается теми же десятью покрытиями.
+    // Надеть скин оружия из инвентаря. Каталог -> SKIN_DEFS через WeaponSkinDefIndex.
     void ApplyEquippedSkin() {
-        const int eq = skinInv_.Equipped(SkinInv::KIND_WEAPON);
+        const int eqCatalog = skinInv_.Equipped(SkinInv::KIND_WEAPON);
+        const int eq = SkinInv::WeaponSkinDefIndex(eqCatalog);
         if (eq >= 0 && eq < SKIN_COUNT && eq != currentSkin_) {
             currentSkin_ = eq;
             RefreshWeaponMaterials();
@@ -9931,17 +9934,17 @@ private:
 
         for (int i = 0; i < 28; ++i) {
             BorderImage* p = mainMenuPanel_->CreateChild<BorderImage>();
-            int sz = Max(2, S(2.0f + rand() % 3));
+            int sz = Max(2, S(2.0f + RandMod(3)));
             p->SetSize(sz, sz * 3);
-            float hue = (rand() % 100) / 100.0f;
+            float hue = (RandMod(100)) / 100.0f;
             Color pc = (hue < 0.5f)
                 ? Color(0.35f + hue * 0.6f, 0.78f, 1.0f, 0.55f)
                 : Color(1.0f, 0.82f - (hue - 0.5f) * 0.5f, 0.25f, 0.55f);
             p->SetColor(pc);
             menuParticles_.Push(SharedPtr<BorderImage>(p));
-            menuParticlePhase_.Push(rand() % 1000 / 1000.0f * 6.283f);
-            menuParticleX_.Push(float(rand() % Max(1, sw)));
-            menuParticleSpeed_.Push((9.0f + rand() % 20) * uiScale_);
+            menuParticlePhase_.Push(RandMod(1000) / 1000.0f * 6.283f);
+            menuParticleX_.Push(float(RandMod(Max(1, sw))));
+            menuParticleSpeed_.Push((9.0f + RandMod(20)) * uiScale_);
         }
 
         int plateW = S(740), plateH = S(620);
@@ -10570,31 +10573,31 @@ private:
         e.type_ = type;
         switch (type) {
             case E_CHARGER:
-                e.health_ = 80.0f;  e.speed_ = 3.4f;  e.scoreValue_ = 200;
+                e.health_ = Balance::EnemyHp(Balance::EK_CHARGER, waveNum_); e.speed_ = 3.4f;  e.scoreValue_ = 200;
                 e.patrolRadius_ = 3.0f; break;
             case E_SHOOTER:
-                e.health_ = 70.0f;  e.speed_ = 1.5f;  e.scoreValue_ = 220;
+                e.health_ = Balance::EnemyHp(Balance::EK_SHOOTER, waveNum_); e.speed_ = 1.5f;  e.scoreValue_ = 220;
                 e.patrolRadius_ = 7.0f; break;
             case E_KAMIKAZE:
-                e.health_ = 52.0f;  e.speed_ = 4.45f; e.scoreValue_ = 240;
+                e.health_ = Balance::EnemyHp(Balance::EK_KAMIKAZE, waveNum_); e.speed_ = 4.45f; e.scoreValue_ = 240;
                 e.patrolRadius_ = 2.0f; break;
             case E_DRONE:
-                e.health_ = 85.0f;  e.speed_ = 2.65f; e.scoreValue_ = 260;
+                e.health_ = Balance::EnemyHp(Balance::EK_DRONE, waveNum_); e.speed_ = 2.65f; e.scoreValue_ = 260;
                 e.patrolRadius_ = 8.0f; break;
             case E_BOSS:
-                e.health_ = 420.0f + (float)waveNum_ * 20.0f; e.speed_ = 2.25f; e.scoreValue_ = 900;
+                e.health_ = Balance::EnemyHp(Balance::EK_BOSS, waveNum_); e.speed_ = 2.25f; e.scoreValue_ = 900;
                 e.patrolRadius_ = 6.0f; break;
             default: // E_MELEE — «штурмовик», идёт в плотную
-                e.health_ = 100.0f + (float)waveNum_ * 8.0f; // волны постепенно жирнее
+                e.health_ = Balance::EnemyHp(Balance::EK_MELEE, waveNum_); // волны постепенно жирнее
                 e.speed_  = 1.9f; e.scoreValue_ = 150;
                 e.patrolRadius_ = 4.0f; break;
         }
         e.maxHealth_ = e.health_;
         e.alive_ = true;
         e.patrolCenter_ = pos;
-        e.phase_ = (float)(rand() % 628) / 100.0f;
-        e.attackTimer_ = 0.5f + (float)(rand() % 100) / 100.0f; // разносим атаки по фазе
-        e.strafePhase_ = (float)(rand() % 628) / 100.0f;
+        e.phase_ = (float)(RandMod(628)) / 100.0f;
+        e.attackTimer_ = 0.5f + (float)(RandMod(100)) / 100.0f; // разносим атаки по фазе
+        e.strafePhase_ = (float)(RandMod(628)) / 100.0f;
         e.burstShots_ = 0.0f;
         e.burstTimer_ = 0.0f;
         e.recoilKick_ = 0.0f;
@@ -10604,8 +10607,8 @@ private:
         e.legLNode_ = rob->GetChild("HipL", true);
         e.legRNode_ = rob->GetChild("HipR", true);
         e.tailNode_ = rob->GetChild("Tail", true);
-        e.animPhase_ = (float)(rand() % 628) / 100.0f;   // рассинхронизируем походку
-        e.cluckTimer_ = 2.0f + (float)(rand() % 600) / 100.0f;
+        e.animPhase_ = (float)(RandMod(628)) / 100.0f;   // рассинхронизируем походку
+        e.cluckTimer_ = 2.0f + (float)(RandMod(600)) / 100.0f;
         enemies_.Push(e);
     }
 
@@ -10614,7 +10617,7 @@ private:
         (void)total;
         if (waveNum_ >= 5 && slot == 0 && (waveNum_ % 5 == 0)) return E_BOSS;      // босс каждые 5 волн
         if (waveNum_ >= 3) {
-            int roll = rand() % 100;
+            int roll = RandMod(100);
             if (roll < 18) return E_DRONE;
             if (roll < 36) return E_KAMIKAZE;
             if (roll < 58) return E_SHOOTER;
@@ -10622,7 +10625,7 @@ private:
             return E_MELEE;
         }
         if (waveNum_ >= 2) {
-            int roll = rand() % 100;
+            int roll = RandMod(100);
             if (roll < 18) return E_KAMIKAZE;
             if (roll < 42) return E_SHOOTER;
             if (roll < 68) return E_CHARGER;
@@ -10632,7 +10635,7 @@ private:
 
     void SpawnWave() {
         ++waveNum_;
-        activeMutator_ = Cyber::PickWaveMutator(waveNum_, rand() % 97);
+        activeMutator_ = Cyber::PickWaveMutator(waveNum_, RandMod(97));
         const Cyber::MutatorInfo& mut = Cyber::GetMutatorInfo(activeMutator_);
         if (waveNum_ > 1) {
             credits_ += 45;
@@ -10664,8 +10667,8 @@ private:
             Vector3 pos;
             bool ok = false;
             for (int attempt = 0; attempt < 24 && !ok; ++attempt) {
-                float ang = (float)(rand() % 360) * 0.0174533f;
-                float r = innerSpawnRadius + (float)(rand() % 1000) / 1000.0f * (outerSpawnRadius - innerSpawnRadius);
+                float ang = (float)(RandMod(360)) * 0.0174533f;
+                float r = innerSpawnRadius + (float)(RandMod(1000)) / 1000.0f * (outerSpawnRadius - innerSpawnRadius);
                 pos = Vector3(cosf(ang) * r, 0.06f, sinf(ang) * r);
                 pos.x_ = Clamp(pos.x_, -half, half);
                 pos.z_ = Clamp(pos.z_, -half, half);
@@ -10712,8 +10715,8 @@ private:
         dir /= len;
         // Разброс тем сильнее, чем дальше цель
         float spread = 0.02f + len * 0.004f;
-        dir.x_ += ((float)(rand() % 1000 - 500) / 500.0f) * spread;
-        dir.y_ += ((float)(rand() % 1000 - 500) / 500.0f) * spread * 0.5f;
+        dir.x_ += ((float)(RandMod(1000) - 500) / 500.0f) * spread;
+        dir.y_ += ((float)(RandMod(1000) - 500) / 500.0f) * spread * 0.5f;
         dir.Normalize();
 
         Node* pr = scene_->CreateChild("EnemyShot", LOCAL);
@@ -10725,7 +10728,7 @@ private:
         sm->SetCastShadows(false);
         if (eggMat_) sm->SetMaterial(eggMat_.Get());          // стрелок плюётся яйцом
         pr->SetScale(Vector3(0.16f, 0.21f, 0.16f));
-        pr->SetRotation(Quaternion((float)(rand() % 360), Vector3(1, 0, 0)));
+        pr->SetRotation(Quaternion((float)(RandMod(360)), Vector3(1, 0, 0)));
 
         ProjectileData pd;
         pd.node_ = pr;
@@ -11030,7 +11033,7 @@ private:
                         SpawnEnemyProjectile(p + Vector3(0, 1.1f, 0) + toDir * 0.6f, camPos, 8.0f);
                     }
                 } else if (los && e.attackTimer_ <= 0.0f && dist < 22.0f && !staggered) {
-                    e.attackTimer_ = 2.2f + (float)(rand() % 80) / 100.0f;
+                    e.attackTimer_ = 2.2f + (float)(RandMod(80)) / 100.0f;
                     e.burstShots_ = 3.0f;
                     e.burstTimer_ = 0.0f;
                 }
@@ -11066,7 +11069,7 @@ private:
                     DamagePlayer(e.enraged_ ? 36.0f : 30.0f);
                     AddCameraShake(0.3f);
                     CreateHitSpark((p + camPos) * 0.5f);
-                } else if (e.attackTimer_ <= 0.0f && dist > 5.5f && !staggered && (rand() % 100) < (e.enraged_ ? 55 : 30)) {
+                } else if (e.attackTimer_ <= 0.0f && dist > 5.5f && !staggered && (RandMod(100)) < (e.enraged_ ? 55 : 30)) {
                     e.attackTimer_ = e.enraged_ ? 1.65f : 2.5f;
                     Vector3 side(-toDir.z_, 0.0f, toDir.x_);
                     SpawnEnemyProjectile(p + Vector3(0, 1.6f, 0) + toDir, camPos, 12.0f);
@@ -11108,7 +11111,7 @@ private:
                 else if (dist < 8.5f)  move = -toDir * effSpd * 0.8f;
                 else                   move = strafe * effSpd * 0.9f * cosf(e.strafePhase_ * 0.7f);
                 if (e.attackTimer_ <= 0.0f && dist < 26.0f && !staggered) {
-                    e.attackTimer_ = 1.95f + (float)(rand() % 70) / 100.0f;
+                    e.attackTimer_ = 1.95f + (float)(RandMod(70)) / 100.0f;
                     e.recoilKick_ = 0.16f;
                     SpawnEnemyProjectile(p + Vector3(0, 0.9f, 0) + toDir * 0.5f, camPos, 10.0f);
                 }
@@ -11193,7 +11196,7 @@ private:
             // Курицы кудахчут в простое — арена не «мёртвая»
             e.cluckTimer_ -= dt;
             if (e.cluckTimer_ <= 0.0f) {
-                e.cluckTimer_ = 6.0f + (float)(rand() % 600) / 100.0f;
+                e.cluckTimer_ = 6.0f + (float)(RandMod(600)) / 100.0f;
                 PlayCluck(p, 0.30f);
             }
 
@@ -11294,12 +11297,12 @@ private:
                     fsm->SetModel(boxModel_);
                     fsm->SetMaterial(featherMat_.Get());
                     fsm->SetCastShadows(false);
-                    float a = (float)(rand() % 628) / 100.0f;
+                    float a = (float)(RandMod(628)) / 100.0f;
                     DebrisData fd;
                     fd.node_ = f;
                     fd.pos_ = n->GetPosition() + Vector3(0, 0.9f, 0);
-                    fd.vel_ = Vector3(cosf(a) * 1.6f, 1.6f + (float)(rand() % 100) / 100.0f, sinf(a) * 1.6f);
-                    fd.spin_ = Vector3((float)(rand() % 400 - 200), (float)(rand() % 400 - 200), 0.0f) * 0.02f;
+                    fd.vel_ = Vector3(cosf(a) * 1.6f, 1.6f + (float)(RandMod(100)) / 100.0f, sinf(a) * 1.6f);
+                    fd.spin_ = Vector3((float)(RandMod(400) - 200), (float)(RandMod(400) - 200), 0.0f) * 0.02f;
                     fd.ttl_ = 1.8f;
                     AddDebris(fd);
                 }
@@ -11332,7 +11335,7 @@ private:
                     cp.node_ = SharedPtr<Node>(n);
                     cp.age_ = 0.0f;
                     cp.maxAge_ = 3.5f;
-                    cp.fallSide_ = (rand() % 2 == 0) ? 1.0f : -1.0f;
+                    cp.fallSide_ = (RandMod(2) == 0) ? 1.0f : -1.0f;
                     cp.startY_ = deathPos.y_;
                     corpses_.Push(cp);
                 }
@@ -11418,14 +11421,14 @@ private:
                 default:         sm->SetMaterial(mat); break;
             }
             sm->SetCastShadows(false);
-            float a = (float)(rand() % 628) / 100.0f;
-            float up = 2.0f + (float)(rand() % 35) / 10.0f;
+            float a = (float)(RandMod(628)) / 100.0f;
+            float up = 2.0f + (float)(RandMod(35)) / 10.0f;
             DebrisData d;
             d.node_ = f;
             d.pos_ = pos + Vector3(0, 0.9f, 0);
             d.vel_ = Vector3(cosf(a) * 2.6f, up, sinf(a) * 2.6f);
-            d.spin_ = Vector3((float)(rand() % 600 - 300), (float)(rand() % 600 - 300),
-                              (float)(rand() % 600 - 300)) * 0.03f;
+            d.spin_ = Vector3((float)(RandMod(600) - 300), (float)(RandMod(600) - 300),
+                              (float)(RandMod(600) - 300)) * 0.03f;
             d.ttl_ = 3.5f;
             AddDebris(d);
         }
@@ -11441,13 +11444,13 @@ private:
             sm->SetModel(boxModel_);
             sm->SetMaterial(robotBodyMat_ ? robotBodyMat_.Get() : metalMaterial_);
             sm->SetCastShadows(false);
-            float a = (float)(rand() % 628) / 100.0f;
-            float up = 3.0f + (float)(rand() % 40) / 10.0f;
+            float a = (float)(RandMod(628)) / 100.0f;
+            float up = 3.0f + (float)(RandMod(40)) / 10.0f;
             DebrisData d;
             d.node_ = frag;
             d.pos_ = pos;
             d.vel_ = Vector3(cosf(a) * 4.0f, up, sinf(a) * 4.0f);
-            d.spin_ = Vector3((float)(rand() % 400 - 200), (float)(rand() % 400 - 200), (float)(rand() % 400 - 200)) * 0.02f;
+            d.spin_ = Vector3((float)(RandMod(400) - 200), (float)(RandMod(400) - 200), (float)(RandMod(400) - 200)) * 0.02f;
             d.ttl_ = 4.0f;
             AddDebris(d);
         }
@@ -11775,7 +11778,7 @@ private:
                     fc.to_ = Vector3(c.x + 0.02f * (float)(k - 1),
                                      CasinoTable::ZoneChipY(z) + 0.02f * (float)k,
                                      c.z + 0.02f * (float)k);
-                    fc.spinDeg_ = (float)(rand() % 360);
+                    fc.spinDeg_ = (float)(RandMod(360));
                     node->SetEnabled(true);
                     node->SetPosition(fc.from_);
                     ++thrown;
@@ -13370,7 +13373,7 @@ private:
         m.life_ = 0.0f;
         m.ttl_ = Max(0.25f, ttl);
         m.baseScale_ = sz;
-        m.spin_ = (float)((rand() % 420) - 210);
+        m.spin_ = (float)((RandMod(420)) - 210);
         m.kind_ = kind;
         m.active_ = true;
         if (m.node_) {
@@ -13382,10 +13385,10 @@ private:
 
     void SpawnCasinoJackpotBurst(const Vector3& center, int count, bool bigWin) {
         for (int i = 0; i < count; ++i) {
-            float a = ((float)i / Max(1, count)) * 6.283185f + ((float)(rand() % 40)) * 0.02f;
-            float spd = (bigWin ? 2.4f : 1.4f) + ((float)(rand() % 100)) * 0.015f;
-            Vector3 vel(cosf(a) * spd, (bigWin ? 4.2f : 2.9f) + ((float)(rand() % 100)) * 0.02f, sinf(a) * spd);
-            Vector3 p = center + Vector3(((float)(rand() % 60) - 30) * 0.01f, 0.05f, ((float)(rand() % 60) - 30) * 0.01f);
+            float a = ((float)i / Max(1, count)) * 6.283185f + ((float)(RandMod(40))) * 0.02f;
+            float spd = (bigWin ? 2.4f : 1.4f) + ((float)(RandMod(100))) * 0.015f;
+            Vector3 vel(cosf(a) * spd, (bigWin ? 4.2f : 2.9f) + ((float)(RandMod(100))) * 0.02f, sinf(a) * spd);
+            Vector3 p = center + Vector3(((float)(RandMod(60)) - 30) * 0.01f, 0.05f, ((float)(RandMod(60)) - 30) * 0.01f);
             SpawnCasino3DParticle(p, vel, bigWin ? 1.85f : 1.25f, (i % 2 == 0) ? 0.11f : 0.06f, (i % 2 == 0) ? 0 : 1);
         }
     }
@@ -13526,6 +13529,17 @@ private:
                 const float elapsed = Clamp(casinoSpinDur_ - casinoSpinTimer_, 0.0f, casinoSpinDur_);
                 const RouletteSim::Frame fr = RouletteSim::SampleAt(casinoTrack_, elapsed);
                 const RouletteSim::Frame ahead = RouletteSim::SampleAt(casinoTrack_, elapsed + 1.0f / 60.0f);
+                // Звук ударов шарика: та же симуляция, поэтому клацанье совпадает с картинкой.
+                while (casinoEventIdx_ < casinoTrack_.events.size() &&
+                       casinoTrack_.events[casinoEventIdx_].t <= elapsed) {
+                    const RouletteSim::Event& ev = casinoTrack_.events[casinoEventIdx_++];
+                    if (ev.kind == RouletteSim::Event::LOCK) {
+                        PlayCasinoSound(casinoSlotStopSound_, 0.75f);
+                    } else {
+                        // Сильный удар громче; ограничиваем, чтобы не резало.
+                        PlayCasinoSound(casinoChipSound_, Clamp(0.25f + ev.strength * 0.035f, 0.2f, 0.7f));
+                    }
+                }
                 casinoWheelVel_ = (ahead.wheelDeg - fr.wheelDeg) * 60.0f;
                 casinoWheelAngle_ = fmodf(casinoTrackBaseWheel_ + fr.wheelDeg, 360.0f);
                 casinoBallSettled_ = fr.locked;
@@ -14351,6 +14365,7 @@ private:
             // Исход — результат физики колеса и шарика (RouletteSim.h), а не выбор
             // числа заранее. Анимация ниже проигрывает эту же траекторию.
             casinoTrack_ = RouletteSim::Simulate(casinoRng_);
+            casinoEventIdx_ = 0;
             casinoTrackValid_ = true;
             casinoTrackBaseWheel_ = casinoWheelAngle_;
             casinoPendingResult_ = casinoTrack_.number;
@@ -15469,7 +15484,7 @@ private:
         m.life_ = 0.0f;
         m.ttl_ = Max(0.2f, ttl);
         m.baseScale_ = sz;
-        m.spin_ = (float)((rand() % 160) - 80);
+        m.spin_ = (float)((RandMod(160)) - 80);
         m.kind_ = kind;
         m.active_ = true;
 
@@ -15822,7 +15837,7 @@ private:
         banyaFromMenu_ = fromMenu;
         banyaOpen_ = true;
         banyaRewardApplied_ = false;
-        banyaSim_.Seed((uint32_t)(timeAcc_ * 1000.0f) ^ (uint32_t)rand() ^ 0xC0C4E7u);
+        banyaSim_.Seed((uint32_t)(timeAcc_ * 1000.0f) ^ (uint32_t)g_gameRng.Next() ^ 0xC0C4E7u);
         banyaSim_.Reset();
         banyaVenikAnim_ = 0.0f;
         banyaLadleAnim_ = 0.0f;
@@ -15960,8 +15975,8 @@ private:
                 banyaLadleAnim_ = 1.2f;
                 PlayBanyaSound(banyaSteamSound_ ? banyaSteamSound_ : barrelBoomSound_, 0.85f);
                 for (int i = 0; i < 14; ++i)
-                    SpawnBanya3DParticle(Vector3(-1.70f + ((rand() % 100) - 50) * 0.005f, 1.38f, 0.65f + ((rand() % 100) - 50) * 0.004f),
-                                         Vector3(((rand() % 100) - 50) * 0.008f, 0.85f + (rand() % 60) * 0.01f, ((rand() % 100) - 50) * 0.006f),
+                    SpawnBanya3DParticle(Vector3(-1.70f + ((RandMod(100)) - 50) * 0.005f, 1.38f, 0.65f + ((RandMod(100)) - 50) * 0.004f),
+                                         Vector3(((RandMod(100)) - 50) * 0.008f, 0.85f + (RandMod(60)) * 0.01f, ((RandMod(100)) - 50) * 0.006f),
                                          1.9f, 0.34f, 0);
                 if (banyaSim_.phase == Banya::PHASE_PLAY)
                     SetBanyaCaption("");
@@ -15971,8 +15986,8 @@ private:
                 banyaVenikAnim_ = 1.6f;
                 PlayBanyaSound(banyaVenikSound_ ? banyaVenikSound_ : wingSlapSound_, 0.88f);
                 for (int i = 0; i < 10; ++i)
-                    SpawnBanya3DParticle(Vector3(0.62f + ((rand() % 100) - 50) * 0.006f, 1.85f, 1.18f + ((rand() % 100) - 50) * 0.004f),
-                                         Vector3(((rand() % 100) - 50) * 0.012f, -0.45f - (rand() % 40) * 0.01f, ((rand() % 100) - 50) * 0.01f),
+                    SpawnBanya3DParticle(Vector3(0.62f + ((RandMod(100)) - 50) * 0.006f, 1.85f, 1.18f + ((RandMod(100)) - 50) * 0.004f),
+                                         Vector3(((RandMod(100)) - 50) * 0.012f, -0.45f - (RandMod(40)) * 0.01f, ((RandMod(100)) - 50) * 0.01f),
                                          1.5f, 0.11f, 3);
                 if (banyaSim_.phase == Banya::PHASE_PLAY)
                     SetBanyaCaption("");
@@ -15983,8 +15998,8 @@ private:
                 banyaLadleAnim_ = 1.2f;
                 PlayBanyaSound(banyaSplashSound_ ? banyaSplashSound_ : armorPickupSound_, 0.85f);
                 for (int i = 0; i < 14; ++i)
-                    SpawnBanya3DParticle(Vector3(0.45f + ((rand() % 100) - 50) * 0.005f, 1.75f, 1.10f),
-                                         Vector3(((rand() % 100) - 40) * 0.014f, 0.65f + (rand() % 60) * 0.01f, ((rand() % 100) - 50) * 0.01f),
+                    SpawnBanya3DParticle(Vector3(0.45f + ((RandMod(100)) - 50) * 0.005f, 1.75f, 1.10f),
+                                         Vector3(((RandMod(100)) - 40) * 0.014f, 0.65f + (RandMod(60)) * 0.01f, ((RandMod(100)) - 50) * 0.01f),
                                          1.05f, 0.07f, 2);
                 if (banyaSim_.phase == Banya::PHASE_PLAY)
                     SetBanyaCaption(wasCold ? "Слишком холодно" : "");
@@ -15995,8 +16010,8 @@ private:
                 banyaDoorTimer_ = 2.6f;
                 PlayBanyaSound(banyaDoorSound_ ? banyaDoorSound_ : dashSound_, 0.80f);
                 for (int i = 0; i < 16; ++i)
-                    SpawnBanya3DParticle(Vector3(2.45f, 1.2f + (rand() % 100) * 0.01f, -1.65f + (rand() % 80) * 0.01f),
-                                         Vector3(-1.35f - (rand() % 50) * 0.01f, -0.18f, 0.45f),
+                    SpawnBanya3DParticle(Vector3(2.45f, 1.2f + (RandMod(100)) * 0.01f, -1.65f + (RandMod(80)) * 0.01f),
+                                         Vector3(-1.35f - (RandMod(50)) * 0.01f, -0.18f, 0.45f),
                                          1.8f, 0.06f, 4);
                 if (banyaSim_.phase == Banya::PHASE_PLAY)
                     SetBanyaCaption(wasCold ? "Слишком холодно" : "");
@@ -16011,7 +16026,7 @@ private:
             PlayBanyaSound(ok ? comboSound_ : emptyClickSound_, 0.85f);
             for (int i = 0; i < 12; ++i)
                 SpawnBanya3DParticle(Vector3(0.62f, 1.80f, 1.25f),
-                                     Vector3(((rand() % 100) - 50) * 0.018f, 0.7f + (rand() % 60) * 0.01f, ((rand() % 100) - 50) * 0.015f),
+                                     Vector3(((RandMod(100)) - 50) * 0.018f, 0.7f + (RandMod(60)) * 0.01f, ((RandMod(100)) - 50) * 0.015f),
                                      1.15f, 0.08f, ok ? 6 : 1);
         }
     }
@@ -16384,8 +16399,8 @@ private:
                 while (banyaSteamAcc_ >= 1.0f) {
                     banyaSteamAcc_ -= 1.0f;
                     SpawnBanya3DParticle(
-                        Vector3(-1.72f + ((rand() % 100) - 50) * 0.005f, 1.38f, 0.68f + ((rand() % 100) - 50) * 0.004f),
-                        Vector3(((rand() % 100) - 50) * 0.004f, 0.55f + (rand() % 50) * 0.008f, ((rand() % 100) - 50) * 0.003f),
+                        Vector3(-1.72f + ((RandMod(100)) - 50) * 0.005f, 1.38f, 0.68f + ((RandMod(100)) - 50) * 0.004f),
+                        Vector3(((RandMod(100)) - 50) * 0.004f, 0.55f + (RandMod(50)) * 0.008f, ((RandMod(100)) - 50) * 0.003f),
                         2.1f, 0.24f + banyaSim_.steam * 0.22f, 0);
                 }
             }

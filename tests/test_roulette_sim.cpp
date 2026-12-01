@@ -198,6 +198,34 @@ int main() {
         check(chiDeck < 88.0, "первая карта колоды равномерна");
     }
 
+    std::puts("== 7. События ударов (звук) ==");
+    {
+        bool sorted = true, inside = true, oneLock = true, anyEvents = false;
+        int hops = 0, partitions = 0;
+        const int N = 2000;
+        for (int i = 0; i < N; ++i) {
+            Casino::Rng r(SeedFor(200000u + (uint64_t)i));
+            const RouletteSim::Track tr = Simulate(r);
+            int locks = 0;
+            float prevT = -1.0f;
+            for (const RouletteSim::Event& ev : tr.events) {
+                if (ev.t < prevT) sorted = false;
+                if (ev.t < 0.0f || ev.t > tr.duration + 1e-4f) inside = false;
+                if (ev.kind == RouletteSim::Event::LOCK) ++locks;
+                if (ev.kind == RouletteSim::Event::HOP) ++hops;
+                if (ev.kind == RouletteSim::Event::PARTITION) ++partitions;
+                prevT = ev.t;
+            }
+            if (locks != 1) oneLock = false;
+            if (!tr.events.empty()) anyEvents = true;
+        }
+        std::printf("  перескоков на %d спинов: %d, отскоков от перегородок: %d\n", N, hops, partitions);
+        check(anyEvents, "у спинов есть удары");
+        check(sorted, "события идут по возрастанию времени");
+        check(inside, "все события внутри длительности спина");
+        check(oneLock, "ровно одна посадка на спин");
+    }
+
     std::printf("\nРезультат: %d пройдено, %d провалено\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

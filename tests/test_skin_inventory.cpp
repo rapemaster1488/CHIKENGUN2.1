@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace SE = SkinEconomy;
 namespace SI = SkinInv;
@@ -381,6 +382,29 @@ int main() {
         int realCount = 0;
         for (int i = 0; i < SI::CatalogSize(); ++i) if (inv.Owns(i)) ++realCount;
         check(realCount == inv.Count(), "счётчик совпадает с содержимым");
+    }
+
+    {
+        // Новые оружейные скины (ГОЛУБЬ, ГОЙ) стоят в конце каталога и не сдвигают фишки.
+        check(SI::CatalogSize() == 24, "каталог: 24 позиции");
+        check(SI::Catalog(22).kind == SI::KIND_WEAPON && std::strcmp(SI::Catalog(22).name, "ГОЛУБЬ") == 0,
+              "22 — ГОЛУБЬ, оружейный");
+        check(SI::Catalog(23).kind == SI::KIND_WEAPON && std::strcmp(SI::Catalog(23).name, "ГОЙ") == 0,
+              "23 — ГОЙ, оружейный");
+        check(SI::Catalog(10).kind == SI::KIND_CHIP, "фишки по-прежнему с индекса 10");
+        check(SI::Catalog(16).kind == SI::KIND_TILE, "домино по-прежнему с индекса 16");
+        check(SI::WeaponSkinCount() == 12, "оружейных покрытий 12");
+        // Отображение SKIN_DEFS <-> каталог взаимно обратное.
+        bool roundTrip = true;
+        for (int d = 0; d < SI::WeaponSkinCount(); ++d) {
+            const int c = SI::WeaponCatalogIndex(d);
+            if (c < 0 || SI::Catalog(c).kind != SI::KIND_WEAPON) roundTrip = false;
+            if (SI::WeaponSkinDefIndex(c) != d) roundTrip = false;
+        }
+        check(roundTrip, "SKIN_DEFS <-> каталог взаимно обратны");
+        check(SI::WeaponSkinDefIndex(10) == -1, "фишка не считается оружейным скином");
+        check(SI::WeaponSkinDefIndex(16) == -1, "домино не считается оружейным скином");
+        check(SI::WeaponCatalogIndex(12) == -1 && SI::WeaponCatalogIndex(-1) == -1, "вне диапазона -> -1");
     }
 
     std::printf("\nITOGO: %d proydeno, %d provaleno\n", g_pass, g_fail);

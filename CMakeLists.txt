@@ -78,6 +78,16 @@ else()
 endif()
 add_test(NAME RouletteSim COMMAND test_roulette_sim)
 
+# 8. Баланс: время убийства каждым оружием каждого врага, монотонность HP.
+add_executable(test_balance_ttk tests/test_balance_ttk.cpp)
+target_include_directories(test_balance_ttk PRIVATE src)
+if(MSVC)
+    target_compile_options(test_balance_ttk PRIVATE /O2 /W3 /EHsc /UNDEBUG)
+else()
+    target_compile_options(test_balance_ttk PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME BalanceTTK COMMAND test_balance_ttk)
+
 # 6. Раскладка 3D-колеса рулетки: 37 лунок, номера над своими карманами и
 #    шарик, который физически может упасть с дорожки внутрь.
 add_executable(test_roulette_wheel3d tests/test_roulette_wheel3d.cpp)
