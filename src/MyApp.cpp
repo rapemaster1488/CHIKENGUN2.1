@@ -5326,17 +5326,19 @@ private:
             else
                 b += "[X] ОРБИТА " + String((int)orbitalCharge_) + "%  ";
             b += (grenadeCooldown_ <= 0.0f) ? "[G] ГРАНАТА  " : ("[G] " + String(grenadeCooldown_, 1) + "с  ");
-            b += (turretCooldown_ <= 0.0f)  ? "[T] ТУРЕЛЬ (100¤)  " : ("[T] " + String((int)turretCooldown_) + "с  ");
-            b += "[B] ПЕРКИ (" + String(credits_) + "¤)  [P] БАНЯ";
+            b += (turretCooldown_ <= 0.0f)  ? "[T] ТУРЕЛЬ (100 кр.)  " : ("[T] " + String((int)turretCooldown_) + "с  ");
+            b += "[B] ПЕРКИ (" + String(credits_) + " кр.)  [P] БАНЯ";
             SetTextIfChanged(statusBuffText_, b);
         }
     }
     
     void UpdateScoreDisplay() {
         if (scoreText_) {
-            String s = "СЧЁТ: " + String(player_.score_) + "  |  " + String(credits_) + "¤  |  УБИЙСТВ: " + String(player_.kills_);
+            String s = "СЧЁТ: " + String(player_.score_) + "  |  " + String(credits_) + " кр.  |  УБИЙСТВ: " + String(player_.kills_);
             if (player_.headshots_ > 0) s += " (◆" + String(player_.headshots_) + ")";
             if (comboCount_ > 1) s += "  |  КОМБО x" + String(comboCount_);
+            if (gameMode_ == MODE_ARENA && econRoundEarned_ > 0)
+                s += "  |  ВОЛНА +" + String(econRoundEarned_) + " ¤";
             s += "\nРЕКОРД: " + String(highScore_) + "  |  ◆ " + String(CountUnlockedAchievements()) + "/" + String(Cyber::TOTAL_ACHIEVEMENTS);
             if (gameMode_ == MODE_ARENA) {
                 int aliveEnemies = 0;
@@ -5481,7 +5483,7 @@ private:
             String costStr = (lvl >= 5) ? "[МАКС. УР. 5/5]" : ("Цена: " + String(GetPerkCost(lvl)) + "¤  (Ур. " + String(lvl) + "/5)");
             return "  [" + String(keyNum) + "]  " + String(name) + "   —   " + costStr + "\n        " + String(desc) + "\n\n";
         };
-        String txt = "ДОСТУПНО КИБЕР-КРЕДИТОВ:  " + String(credits_) + " ¤\n\n";
+        String txt = "ДОСТУПНО КИБЕР-КРЕДИТОВ:  " + String(credits_) + " кр.\n\n";
         txt += fmtRow(1, "ТИТАНОВОЕ ОПЕРЕНИЕ", perkHpLvl_,  "+25 к макс. HP и мгновенное лечение +40 HP");
         txt += fmtRow(2, "УСКОРЕННЫЙ ЗАТВОР",  perkRofLvl_, "+12% скорострельности и скорости перезарядки");
         txt += fmtRow(3, "КАЛИБР ВОЛЬФРАМ",    perkDmgLvl_, "+14% урона всему оружию, гранатам и авто-турелям");
