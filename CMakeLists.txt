@@ -96,6 +96,26 @@ else()
     target_compile_options(test_skin_inventory PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
 endif()
 add_test(NAME SkinInventory COMMAND test_skin_inventory)
+
+# Оптимизация казино: политика качества (что снимаем и в каком порядке) и
+# батчинг статики (сколько вызовов экономим, ничего не теряя).
+add_executable(test_casino_perf tests/test_casino_perf.cpp)
+target_include_directories(test_casino_perf PRIVATE src)
+if (WIN32)
+    target_compile_options(test_casino_perf PRIVATE /O2 /W3 /EHsc /UNDEBUG)
+else()
+    target_compile_options(test_casino_perf PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME CasinoPerf COMMAND test_casino_perf)
+
+add_executable(test_casino_batch tests/test_casino_batch.cpp)
+target_include_directories(test_casino_batch PRIVATE src)
+if (WIN32)
+    target_compile_options(test_casino_batch PRIVATE /O2 /W3 /EHsc /UNDEBUG)
+else()
+    target_compile_options(test_casino_batch PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME CasinoBatch COMMAND test_casino_batch)
 set_tests_properties(CorePhysicsAndAssets PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "CHIKENGUN_DATA_DIR=${CMAKE_CURRENT_SOURCE_DIR}/Data"
@@ -105,6 +125,7 @@ find_package(Python3 COMPONENTS Interpreter QUIET)
 if(Python3_Interpreter_FOUND)
     add_test(NAME ChipAtlas COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_chip_atlas.py")
     add_test(NAME PbrParams COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pbr_params.py")
+    add_test(NAME CasinoUiThrottle COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_casino_ui_throttle.py")
     add_test(NAME UrhoAppleCpuPatch
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_urho_apple_cpu_patch.py")
 endif()
