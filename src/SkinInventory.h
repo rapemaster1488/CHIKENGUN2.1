@@ -49,7 +49,7 @@ struct SkinInfo {
 // Каталог. Первые 10 — те самые PBR-покрытия оружия, что уже были в игре
 // (SKIN_DEFS в MyApp.cpp), у них просто появилась редкость и цена. Дальше —
 // фишки казино и домино, чтобы у рынка было что продавать с самого начала.
-inline int CatalogSize() { return 22; }
+inline int CatalogSize() { return 24; }
 
 inline const SkinInfo& Catalog(int i) {
     static const SkinInfo k[] = {
@@ -78,11 +78,32 @@ inline const SkinInfo& Catalog(int i) {
         { "ДОМИНО ХРОМ",  SkinEconomy::RAR_RARE,     KIND_TILE },
         { "ДОМИНО КОСМОС",SkinEconomy::RAR_EPIC,     KIND_TILE },
         { "ДОМИНО КОРОНА",SkinEconomy::RAR_LEGEND,   KIND_TILE },
+        // 22..23 — новые оружейные покрытия. Стоят в конце, чтобы не сдвигать
+        // фишки и домино (их индексы зашиты в стартовый набор и в сохранения).
+        { "ГОЛУБЬ",       SkinEconomy::RAR_UNCOMMON, KIND_WEAPON },
+        { "ГОЙ",          SkinEconomy::RAR_RARE,     KIND_WEAPON },
     };
     if (i < 0) i = 0;
-    if (i >= 22) i = 21;
+    if (i >= CatalogSize()) i = CatalogSize() - 1;
     return k[i];
 }
+
+// Оружейные покрытия: индекс в SKIN_DEFS (MyApp.cpp) -> индекс каталога.
+// SKIN_DEFS идёт 0..11; каталог для оружия — 0..9 и 22..23.
+inline int WeaponSkinCount() { return 12; }
+inline int WeaponCatalogIndex(int skinDef) {
+    static const int map[12] = { 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 22, 23 };
+    if (skinDef < 0 || skinDef >= WeaponSkinCount()) return -1;
+    return map[skinDef];
+}
+// Обратное: индекс каталога -> индекс SKIN_DEFS, или -1, если это не оружейный скин.
+inline int WeaponSkinDefIndex(int catalog) {
+    for (int d = 0; d < WeaponSkinCount(); ++d)
+        if (WeaponCatalogIndex(d) == catalog) return d;
+    return -1;
+}
+
+
 
 // Цена скина из каталога (учитывает редкость).
 inline int CatalogPrice(int i) {
@@ -347,6 +368,25 @@ inline CaseResult OpenCase(Inventory& inv, int wallet, int caseIdx, int caseKind
     r.dropped = pick;
     r.rarity = Catalog(pick).rarity;
     return r;
+}
+
+// Оружейный скин с индексом SKIN_DEFS куплен (или выдан стартом)?
+inline bool WeaponSkinOwned(const Inventory& inv, int skinDef) {
+    const int c = WeaponCatalogIndex(skinDef);
+    return c >= 0 && inv.Owns(c);
+}
+
+// Следующий КУПЛЕННЫЙ оружейный скин в направлении dir (+1/-1) по кругу.
+// Не купленные пропускаются, поэтому переключение не выдаёт скины бесплатно.
+// Возвращает -1, если купленных нет.
+inline int NextOwnedWeaponSkin(const Inventory& inv, int cur, int dir, int count) {
+    if (count <= 0) return -1;
+    int n = cur;
+    for (int k = 0; k < count; ++k) {
+        n = ((n + dir) % count + count) % count;
+        if (WeaponSkinOwned(inv, n)) return n;
+    }
+    return -1;
 }
 
 } // namespace SkinInv

@@ -9,6 +9,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstring>
 
 namespace SE = SkinEconomy;
 namespace SI = SkinInv;
@@ -35,7 +36,7 @@ int main() {
         // Первые 10 записей — те самые PBR-покрытия из MyApp.cpp. Если
         // порядок разъедется, игрок наденет один скин, а материал возьмётся
         // от другого.
-        check(SI::CatalogSize() == 22, "22 скина в каталоге");
+        check(SI::CatalogSize() == 24, "24 скина в каталоге");
         const char* expect[10] = { "GUNMETAL", "GOLD 24K", "CYBER NEON", "CRIMSON",
                                    "ARCTIC", "OCEAN PLASMA", "VOID QUANTUM",
                                    "TOXIC BIO", "OBSIDIAN 4K", "SOLAR FLARE" };
@@ -381,6 +382,51 @@ int main() {
         int realCount = 0;
         for (int i = 0; i < SI::CatalogSize(); ++i) if (inv.Owns(i)) ++realCount;
         check(realCount == inv.Count(), "счётчик совпадает с содержимым");
+    }
+
+    {
+        // Новые оружейные скины (ГОЛУБЬ, ГОЙ) стоят в конце каталога и не сдвигают фишки.
+        check(SI::CatalogSize() == 24, "каталог: 24 позиции");
+        check(SI::Catalog(22).kind == SI::KIND_WEAPON && std::strcmp(SI::Catalog(22).name, "ГОЛУБЬ") == 0,
+              "22 — ГОЛУБЬ, оружейный");
+        check(SI::Catalog(23).kind == SI::KIND_WEAPON && std::strcmp(SI::Catalog(23).name, "ГОЙ") == 0,
+              "23 — ГОЙ, оружейный");
+        check(SI::Catalog(10).kind == SI::KIND_CHIP, "фишки по-прежнему с индекса 10");
+        check(SI::Catalog(16).kind == SI::KIND_TILE, "домино по-прежнему с индекса 16");
+        check(SI::WeaponSkinCount() == 12, "оружейных покрытий 12");
+        // Отображение SKIN_DEFS <-> каталог взаимно обратное.
+        bool roundTrip = true;
+        for (int d = 0; d < SI::WeaponSkinCount(); ++d) {
+            const int c = SI::WeaponCatalogIndex(d);
+            if (c < 0 || SI::Catalog(c).kind != SI::KIND_WEAPON) roundTrip = false;
+            if (SI::WeaponSkinDefIndex(c) != d) roundTrip = false;
+        }
+        check(roundTrip, "SKIN_DEFS <-> каталог взаимно обратны");
+        check(SI::WeaponSkinDefIndex(10) == -1, "фишка не считается оружейным скином");
+        check(SI::WeaponSkinDefIndex(16) == -1, "домино не считается оружейным скином");
+        check(SI::WeaponCatalogIndex(12) == -1 && SI::WeaponCatalogIndex(-1) == -1, "вне диапазона -> -1");
+    }
+
+    {
+        // Переключение Q/E идёт только по купленным оружейным скинам.
+        SI::Inventory inv;   // стартовый: купленный оружейный скин только def 0
+        check(SI::WeaponSkinOwned(inv, 0), "стартовый скин куплен");
+        check(!SI::WeaponSkinOwned(inv, 10), "ГОЛУБЬ без покупки не куплен");
+        check(SI::NextOwnedWeaponSkin(inv, 0, +1, 12) == 0, "единственный купленный — остаётся на нём");
+        inv.Grant(22);   // ГОЛУБЬ = def 10
+        check(SI::WeaponSkinOwned(inv, 10), "после покупки ГОЛУБЬ куплен");
+        check(SI::NextOwnedWeaponSkin(inv, 0, +1, 12) == 10, "вперёд: 0 -> ГОЛУБЬ (пропуск не купленных)");
+        check(SI::NextOwnedWeaponSkin(inv, 0, -1, 12) == 10, "назад по кругу: 0 -> ГОЛУБЬ");
+        check(SI::NextOwnedWeaponSkin(inv, 10, +1, 12) == 0, "ГОЛУБЬ -> 0 по кругу");
+        check(!SI::WeaponSkinOwned(inv, 11), "ГОЙ не куплен, не предлагается");
+        check(SI::NextOwnedWeaponSkin(inv, 10, +1, 12) != 11, "не купленный ГОЙ не выбирается");
+        check(SI::NextOwnedWeaponSkin(inv, 0, +1, 0) == -1, "пустой список -> -1");
+        bool onlyWeapons = true;
+        for (int k = 0; k < 40; ++k) {
+            const int n = SI::NextOwnedWeaponSkin(inv, k % 12, (k & 1) ? 1 : -1, 12);
+            if (n >= 0 && SI::WeaponCatalogIndex(n) < 0) onlyWeapons = false;
+        }
+        check(onlyWeapons, "результат всегда оружейный скин");
     }
 
     std::printf("\nITOGO: %d proydeno, %d provaleno\n", g_pass, g_fail);

@@ -58,6 +58,46 @@ else()
 endif()
 add_test(NAME KeyboardMap COMMAND test_keyboard_map)
 
+# 6. Боевое ядро: сетка статики (эквивалентна линейному перебору) и реакция на попадание.
+add_executable(test_combat_core tests/test_combat_core.cpp)
+target_include_directories(test_combat_core PRIVATE src)
+if(MSVC)
+    target_compile_options(test_combat_core PRIVATE /O2 /W3 /EHsc /UNDEBUG)
+else()
+    target_compile_options(test_combat_core PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME CombatCore COMMAND test_combat_core)
+
+# 7. Рулетка: физика колеса и шарика + честный RNG (исход из симуляции, не rand()).
+add_executable(test_roulette_sim tests/test_roulette_sim.cpp)
+target_include_directories(test_roulette_sim PRIVATE src)
+if(MSVC)
+    target_compile_options(test_roulette_sim PRIVATE /O2 /W3 /EHsc /UNDEBUG)
+else()
+    target_compile_options(test_roulette_sim PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME RouletteSim COMMAND test_roulette_sim)
+
+# 8. Баланс: время убийства каждым оружием каждого врага, монотонность HP.
+add_executable(test_balance_ttk tests/test_balance_ttk.cpp)
+target_include_directories(test_balance_ttk PRIVATE src)
+if(MSVC)
+    target_compile_options(test_balance_ttk PRIVATE /O2 /W3 /EHsc /UNDEBUG)
+else()
+    target_compile_options(test_balance_ttk PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME BalanceTTK COMMAND test_balance_ttk)
+
+# 9. Экономика: награды, потолок за раунд, бонусы, помощь (виртуальные кредиты).
+add_executable(test_economy tests/test_economy.cpp)
+target_include_directories(test_economy PRIVATE src)
+if(MSVC)
+    target_compile_options(test_economy PRIVATE /O2 /W3 /EHsc /UNDEBUG)
+else()
+    target_compile_options(test_economy PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME Economy COMMAND test_economy)
+
 # 6. Раскладка 3D-колеса рулетки: 37 лунок, номера над своими карманами и
 #    шарик, который физически может упасть с дорожки внутрь.
 add_executable(test_roulette_wheel3d tests/test_roulette_wheel3d.cpp)
