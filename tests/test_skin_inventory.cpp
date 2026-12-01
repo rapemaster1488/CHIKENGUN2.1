@@ -36,7 +36,7 @@ int main() {
         // Первые 10 записей — те самые PBR-покрытия из MyApp.cpp. Если
         // порядок разъедется, игрок наденет один скин, а материал возьмётся
         // от другого.
-        check(SI::CatalogSize() == 22, "22 скина в каталоге");
+        check(SI::CatalogSize() == 24, "24 скина в каталоге");
         const char* expect[10] = { "GUNMETAL", "GOLD 24K", "CYBER NEON", "CRIMSON",
                                    "ARCTIC", "OCEAN PLASMA", "VOID QUANTUM",
                                    "TOXIC BIO", "OBSIDIAN 4K", "SOLAR FLARE" };
