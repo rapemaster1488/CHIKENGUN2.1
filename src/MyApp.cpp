@@ -1106,7 +1106,9 @@ private:
     SharedPtr<Light> casinoSpotLight_; // spot на колесо (тени по ступени)
     // Диагностика батчинга: сколько draw call'ов в зале и сколько из них
     // можно слить. Заполняется при создании сцены, показывается в F3.
-    static const int kCasinoBatchMax = 256;
+    // Лимит диагностического учёта. Деталей зала после пакета «красиво»
+    // стало ~131 — берём 320 с запасом, чтобы счётчик не обрезал профиль.
+    static const int kCasinoBatchMax = 320;
     CasinoBatch::Item casinoBatchItems_[kCasinoBatchMax];
     int casinoBatchCount_ = 0;
     int casinoBatchSaved_ = 0;      // сколько вызовов даст слияние
@@ -12530,6 +12532,87 @@ private:
                        boxModel_, (side < 0 ? neonCyanMat.Get() : neonRubyMat.Get()), Quaternion::IDENTITY, false);
             }
         }
+        // ===== БОГАТСТВО ЗАЛА (ПАКЕТ «КРАСИВО», НЕ МЕНЯЯ КОМПОЗИЦИЮ) =====
+        // Правило, из которого всё выведено: НИЧЕГО не сдвигаем, не убираем и
+        // не перекрашиваем из того, что игрок уже одобрил. Добавляем только
+        // детали, которые читаются как деньги: филёнки на стенах, бра между
+        // колоннами, кессоны на потолке, подиум под столом, бордюр ковра.
+        // Всё это static и не участвует в анимации.
+        {
+            // 1. Буазери: вертикальные латунные рейки и филёнки на стенах.
+            //    Раньше стена была одной доской во всю высоту — самый
+            //    «дешёвый» элемент зала.
+            for (int bx = -7; bx <= 7; ++bx) {
+                if (bx == 0) continue;   // центр задней стены занят аркой
+                addObj(nullptr, "WallPanelReed", Vector3((float)bx * 1.02f, 2.30f, 5.02f),
+                       Vector3(0.035f, 4.10f, 0.035f), boxModel_, brassMat,
+                       Quaternion::IDENTITY, false);
+            }
+            // 2. Горизонтальные латунные пояса: под и над филёнкой.
+            addObj(nullptr, "WallBeltLow",  Vector3(0.0f, 0.62f, 5.04f), Vector3(17.2f, 0.045f, 0.04f), boxModel_, brassMat, Quaternion::IDENTITY, false);
+            addObj(nullptr, "WallBeltHigh", Vector3(0.0f, 4.02f, 5.04f), Vector3(17.2f, 0.045f, 0.04f), boxModel_, brassMat, Quaternion::IDENTITY, false);
+            // То же на боковых стенах — иначе зал «одет» только спереди.
+            for (int bz = -6; bz <= 6; ++bz) {
+                if (bz == 0) continue;
+                for (int side = -1; side <= 1; side += 2) {
+                    addObj(nullptr, "WallPanelReedS", Vector3((float)side * 6.22f, 2.30f, (float)bz * 1.05f),
+                           Vector3(0.035f, 4.10f, 0.035f), boxModel_, brassMat,
+                           Quaternion::IDENTITY, false);
+                }
+            }
+            for (int side = -1; side <= 1; side += 2) {
+                addObj(nullptr, "WallBeltLowS",  Vector3((float)side * 6.24f, 0.62f, 0.2f), Vector3(0.04f, 0.045f, 13.8f), boxModel_, brassMat, Quaternion::IDENTITY, false);
+                addObj(nullptr, "WallBeltHighS", Vector3((float)side * 6.24f, 4.02f, 0.2f), Vector3(0.04f, 0.045f, 13.8f), boxModel_, brassMat, Quaternion::IDENTITY, false);
+            }
+
+            // 3. Бра между колоннами: тёплые тепловые пятна на стенах.
+            //    Свет не добавляем (это дорого и меняет баланс) — только
+            //    сами светильники из HDR-материала. В кадре они читаются
+            //    как живые точки, дающие залу глубину.
+            for (int ci = 0; ci < 4; ++ci) {
+                const float cz = -2.0f + (float)ci * 2.25f;
+                for (int side = -1; side <= 1; side += 2) {
+                    const float cx = (float)side * 5.62f;
+                    // Кронштейн + плафон.
+                    addObj(nullptr, "SconceArm", Vector3(cx - (float)side * 0.12f, 2.62f, cz),
+                           Vector3(0.24f, 0.05f, 0.05f), boxModel_, brassMat, Quaternion::IDENTITY, false);
+                    addObj(nullptr, "SconceCup", Vector3(cx - (float)side * 0.26f, 2.56f, cz),
+                           Vector3(0.19f, 0.19f, 0.19f), sphereModel_, neonGoldMat.Get(),
+                           Quaternion::IDENTITY, false);
+                }
+            }
+
+            // 4. Кессонный потолок: без него верх кадра — глухая плита.
+            //    Решётка балок по потолку, латунь по низу.
+            for (int cg = -4; cg <= 4; ++cg) {
+                addObj(nullptr, "CeilBeamX", Vector3(0.0f, 4.70f, 0.2f + (float)cg * 1.55f),
+                       Vector3(17.0f, 0.16f, 0.16f), boxModel_, mahogMat, Quaternion::IDENTITY, false);
+            }
+            for (int cg = -5; cg <= 5; ++cg) {
+                addObj(nullptr, "CeilBeamZ", Vector3((float)cg * 1.55f, 4.70f, 0.2f),
+                       Vector3(0.16f, 0.16f, 13.6f), boxModel_, mahogMat, Quaternion::IDENTITY, false);
+            }
+            // Розетка вокруг люстры: круглый золотой медальон на потолке.
+            addObj(nullptr, "CeilRosette", Vector3(0.0f, 4.72f, 0.05f),
+                   Vector3(2.35f, 0.10f, 2.35f), cylModel_, goldMat, Quaternion::IDENTITY, false);
+            addObj(nullptr, "CeilRosetteRim", Vector3(0.0f, 4.78f, 0.05f),
+                   Vector3(2.55f, 0.06f, 2.55f), cylModel_, brassMat, Quaternion::IDENTITY, false);
+
+            // 5. Подиум под столом: стол стоит на низком возвышении —
+            //    сразу читается «VIP-зона», а не «стол посреди пола».
+            addObj(nullptr, "TableDaisBase", Vector3(0.0f, 0.035f, 0.0f),
+                   Vector3(5.10f, 0.07f, 3.70f), boxModel_, mahogMat, Quaternion::IDENTITY, false);
+            addObj(nullptr, "TableDaisTrim", Vector3(0.0f, 0.072f, 0.0f),
+                   Vector3(5.16f, 0.012f, 3.76f), boxModel_, brassMat, Quaternion::IDENTITY, false);
+
+            // 6. Бордюр ковра: золотая кайма по периметру — ковёр перестаёт
+            //    быть «пятном на полу».
+            addObj(nullptr, "CarpetTrimN", Vector3(-0.10f, 0.020f, 0.15f - 2.19f), Vector3(6.42f, 0.006f, 0.03f), boxModel_, brassMat, Quaternion::IDENTITY, false);
+            addObj(nullptr, "CarpetTrimS", Vector3(-0.10f, 0.020f, 0.15f + 2.19f), Vector3(6.42f, 0.006f, 0.03f), boxModel_, brassMat, Quaternion::IDENTITY, false);
+            addObj(nullptr, "CarpetTrimW", Vector3(-0.10f - 3.19f, 0.020f, 0.15f), Vector3(0.03f, 0.006f, 4.42f), boxModel_, brassMat, Quaternion::IDENTITY, false);
+            addObj(nullptr, "CarpetTrimE", Vector3(-0.10f + 3.19f, 0.020f, 0.15f), Vector3(0.03f, 0.006f, 4.42f), boxModel_, brassMat, Quaternion::IDENTITY, false);
+        }
+
         // Задняя неоновая VIP-арка и 5-лучевая корона «РОЯЛЬ» на задней стене
         addObj(nullptr, "BackNeonArchTop", Vector3(0.0f, 3.65f, 4.98f), Vector3(6.8f, 0.08f, 0.08f), boxModel_, casinoNeonSignMat_.Get(), Quaternion::IDENTITY, false);
         addObj(nullptr, "BackNeonArchL",   Vector3(-3.4f,2.05f, 4.98f), Vector3(0.08f, 3.25f,0.08f), boxModel_, neonCyanMat.Get(), Quaternion::IDENTITY, false);
