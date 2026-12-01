@@ -50,16 +50,24 @@ int main() {
         }
     }
 
-    std::puts("== 2. Bloom — главная цель оптимизации, а не геометрия ==");
+    std::puts("== 2. Bloom в казино выключен всегда — это регрессия, а не фича ==");
     {
-        // На кино-ступени bloom даёт 16 из ~19 проходов: это 4/5 бюджета
-        // пост-обработки. Если соотношение поменяется, оптимизация начнёт
-        // бить не туда.
+        // ИСТОРИЯ. В версии, которой игрок восхищался, bloom в казино был
+        // выключен жёстко (17 полных проходов ради свечения латуни). Я
+        // «улучшил»: включил его по ступени качества. Игрок ответил:
+        // «ниче не поменялось, верни ту комнату». Поэтому инвариант теперь
+        // такой: bloom не включается НИ НА ОДНОЙ ступени, но шейдер цел.
+        for (int t = CP::TIER_CINEMA; t <= CP::TIER_FAST; ++t) {
+            check(!CP::UseBloom(t), "bloom в казино выключен на любой ступени");
+        }
+        check(CP::BloomAvailable(), "bloom архитектурно доступен (не сломан)");
+
+        // Бюджет кадра без bloom: кинематика + хрома + FXAA.
         const int all = CP::PostPasses(CP::TIER_CINEMA, false);
-        const int noBloom = CP::PostPasses(CP::TIER_MEDIUM, false);
-        check(all >= 19, "кино-ступень: не меньше 19 fullscreen-проходов");
-        check(noBloom <= 3, "MEDIUM: не больше трёх проходов (кино + FXAA)");
-        check(all - noBloom >= 15, "снятие bloom экономит не меньше 15 проходов");
+        const int fast = CP::PostPasses(CP::TIER_FAST, false);
+        check(all <= 4, "кино-ступень не дороже 4 полных проходов");
+        check(fast <= 1, "FAST-ступень не дороже 1 прохода");
+        check(all > fast, "ступени всё ещё различаются по цене");
 
         // При включённом MSAA FXAA не нужен — он не должен дублировать работу.
         check(!CP::UseFxaa(CP::TIER_CINEMA, true), "при MSAA FXAA не включается");
@@ -80,14 +88,12 @@ int main() {
 
     std::puts("== 4. Порядок снятия: сначала незаметное ==");
     {
-        // Хрома уходит РАНЬШЕ bloom (она незаметнее), bloom — раньше
-        // кинематики (она задаёт цвет зала).
-        check(CP::UseBloom(CP::TIER_HIGH), "на HIGH bloom ещё есть");
+        // Хрома уходит РАНЬШЕ кинематики (она незаметнее), кинематика —
+        // последнее, что снимаем: она задаёт цвет зала.
         check(!CP::UseChromaticAberration(CP::TIER_HIGH), "на HIGH хрома уже снята");
-        check(!CP::UseBloom(CP::TIER_MEDIUM), "на MEDIUM bloom снят");
-        check(CP::UseCinema(CP::TIER_MEDIUM), "но кинематика ещё есть — зал цветной");
+        check(CP::UseCinema(CP::TIER_MEDIUM), "на MEDIUM кинематика ещё есть");
         check(!CP::UseCinema(CP::TIER_FAST), "на FAST кинематика снята");
-        // Неон уходит вместе с bloom: он светит только в bloom.
+        // Неон выключается на MEDIUM: светит в пустоту.
         check(CP::UseNeonLights(CP::TIER_HIGH), "на HIGH неон ещё есть");
         check(!CP::UseNeonLights(CP::TIER_MEDIUM), "на MEDIUM неон снят");
     }
@@ -162,7 +168,7 @@ int main() {
         // не больше 20 полных кадров постобработки.
         for (int t = CP::TIER_CINEMA; t <= CP::TIER_FAST; ++t) {
             const int p = CP::PostPasses(t, false);
-            check(p >= 0 && p <= 20, "проходов пост-обработки в разумных пределах");
+            check(p >= 0 && p <= 4, "проходов пост-обработки не больше четырёх");
             check(CP::PostDivisor(t) == 1 || CP::PostDivisor(t) == 2,
                   "делитель пост-обработки — 1 или 2");
         }

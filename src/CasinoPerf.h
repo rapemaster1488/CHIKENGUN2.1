@@ -39,10 +39,21 @@ enum Tier {
 
 // ЧТО СНИМАЕТСЯ НА КАЖДОЙ СТУПЕНИ — по убыванию «цена/заметность».
 
-// 1. Bloom: 16 fullscreen-проходов, 8 rgba16f-таргетов. Самая дорогая вещь
-//    в кадре и при этом самая незаметная в зале: свечение даёт только
-//    латунь под люстрой. Снимаем ПЕРВЫМ.
-inline bool UseBloom(int tier) { return tier <= TIER_HIGH; }
+// 1. Bloom: 16 fullscreen-проходов, 8 rgba16f-таргетов — самая дорогая вещь
+//    в кадре. В КАЗИНО ОН ВЫКЛЮЧЕН ВСЕГДА, и это не моя оптимизация:
+//    так было в версии, которой игрок восхищался (casinoRenderPath_->
+//    SetEnabled("BloomHDR", false) стояло жёстко, до всякой моей правки).
+//    Свечение в зале даёт только латунь под люстрой — за 16 полных
+//    проходов это не окупается.
+//
+//    Я один раз «улучшил» — включил bloom по ступени качества. Игрок
+//    ответил: «ниче не поменялось, верни ту комнату, на которую я
+//    восхищался». Поэтому возвращено на false и закреплено тестом.
+inline bool UseBloom(int /*tier*/) { return false; }
+
+// Отдельно: bloom РАЗРЕШЁН архитектурно (не сломан, шейдер на месте) —
+// это флаг для желающих включить вручную, а не для рантайма.
+inline bool BloomAvailable() { return true; }
 
 // 2. Хроматические аберрации в кинематике: +2 выборки текстуры на пиксель
 //    в fullscreen. На глаз — почти ничего, по цене — треть прохода.
@@ -66,8 +77,9 @@ inline bool UseSpotShadows(int tier) { return tier <= TIER_HIGH; }
 //    и это правильно: point-shadow = 6 рендеров сцены. Возвращать нельзя.
 inline bool UsePointShadows(int) { return false; }
 
-// 7. Второй (розовый) неоновый свет. Он и так выключен на слабых GPU;
-//    на MEDIUM и ниже снимаем совсем — зал остаётся тёплым от люстры.
+// 7. Неоновые лампы по стенам. Включаются только на среднем GPU и выше
+//    (Feel::KeepNeonLights) и выключаются на MEDIUM-ступени казино: они
+//    светят в пустоту, зал и так тёплый от люстры.
 inline bool UseNeonLights(int tier) { return tier <= TIER_HIGH; }
 
 // 8. Дальность тумана/обрезки: на FAST можно резать дальний план, его всё
@@ -162,6 +174,7 @@ inline int NextStep(float avgMs, float stableSec, int tier) {
 inline int PostPasses(int tier, bool msaaEnabled) {
     int n = 0;
     if (UseBloom(tier)) n += 16;          // BloomHDR: 8 таргетов × 2 (bright+blur)
+    // В казино bloom выключен, поэтому на практике счёт всегда без него.
     if (UseCinema(tier)) n += 2;          // TONEMAP + CAS4K
     if (UseChromaticAberration(tier)) n += 1;  // хрома идёт внутри TONEMAP, но по цене = проход
     if (UseFxaa(tier, msaaEnabled)) n += 1;
