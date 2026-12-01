@@ -407,6 +407,28 @@ int main() {
         check(SI::WeaponCatalogIndex(12) == -1 && SI::WeaponCatalogIndex(-1) == -1, "вне диапазона -> -1");
     }
 
+    {
+        // Переключение Q/E идёт только по купленным оружейным скинам.
+        SI::Inventory inv;   // стартовый: купленный оружейный скин только def 0
+        check(SI::WeaponSkinOwned(inv, 0), "стартовый скин куплен");
+        check(!SI::WeaponSkinOwned(inv, 10), "ГОЛУБЬ без покупки не куплен");
+        check(SI::NextOwnedWeaponSkin(inv, 0, +1, 12) == 0, "единственный купленный — остаётся на нём");
+        inv.Grant(22);   // ГОЛУБЬ = def 10
+        check(SI::WeaponSkinOwned(inv, 10), "после покупки ГОЛУБЬ куплен");
+        check(SI::NextOwnedWeaponSkin(inv, 0, +1, 12) == 10, "вперёд: 0 -> ГОЛУБЬ (пропуск не купленных)");
+        check(SI::NextOwnedWeaponSkin(inv, 0, -1, 12) == 10, "назад по кругу: 0 -> ГОЛУБЬ");
+        check(SI::NextOwnedWeaponSkin(inv, 10, +1, 12) == 0, "ГОЛУБЬ -> 0 по кругу");
+        check(!SI::WeaponSkinOwned(inv, 11), "ГОЙ не куплен, не предлагается");
+        check(SI::NextOwnedWeaponSkin(inv, 10, +1, 12) != 11, "не купленный ГОЙ не выбирается");
+        check(SI::NextOwnedWeaponSkin(inv, 0, +1, 0) == -1, "пустой список -> -1");
+        bool onlyWeapons = true;
+        for (int k = 0; k < 40; ++k) {
+            const int n = SI::NextOwnedWeaponSkin(inv, k % 12, (k & 1) ? 1 : -1, 12);
+            if (n >= 0 && SI::WeaponCatalogIndex(n) < 0) onlyWeapons = false;
+        }
+        check(onlyWeapons, "результат всегда оружейный скин");
+    }
+
     std::printf("\nITOGO: %d proydeno, %d provaleno\n", g_pass, g_fail);
     return g_fail == 0 ? 0 : 1;
 }

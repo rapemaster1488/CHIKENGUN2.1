@@ -9259,8 +9259,20 @@ private:
         ShowMessage(String("Оружие: ") + WEAPON_DEFS[next].name);
     }
 
+    // Q/E: переключение только по купленным скинам.
     void CycleSkin(int dir) {
-        currentSkin_ = ((currentSkin_ + dir) % SKIN_COUNT + SKIN_COUNT) % SKIN_COUNT;
+        const int next = SkinInv::NextOwnedWeaponSkin(skinInv_, currentSkin_, dir, SKIN_COUNT);
+        if (next < 0) { ShowMessage("PBR-скины: ни один не куплен, см. магазин"); return; }
+        SelectWeaponSkin(next);
+    }
+
+    // Выбор конкретного скина (оружейка). Не купленный не применяется.
+    void SelectWeaponSkin(int i) {
+        if (!SkinInv::WeaponSkinOwned(skinInv_, i)) {
+            ShowMessage(String("Скин «") + SKIN_DEFS[i].name + "» не куплен — см. магазин");
+            return;
+        }
+        currentSkin_ = i;
         PlayUISound();
         RefreshWeaponMaterials();
         BuildWeaponModel(currentWeapon_);
@@ -9470,7 +9482,7 @@ private:
         for (unsigned i = 0; i < (unsigned)armorySkinRows_.Size(); ++i) {
             UIElement* row = armorySkinRows_[i];
             IntVector2 rp = screenPos(row);
-            if (rp.x_ <= mp.x_ && mp.x_ < rp.x_ + (int)row->GetWidth() && rp.y_ <= mp.y_ && mp.y_ < rp.y_ + (int)row->GetHeight()) { CycleSkin((int)i - currentSkin_); return; }
+            if (rp.x_ <= mp.x_ && mp.x_ < rp.x_ + (int)row->GetWidth() && rp.y_ <= mp.y_ && mp.y_ < rp.y_ + (int)row->GetHeight()) { SelectWeaponSkin((int)i); return; }
         }
     }
 

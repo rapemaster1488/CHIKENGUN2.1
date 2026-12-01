@@ -103,6 +103,8 @@ inline int WeaponSkinDefIndex(int catalog) {
     return -1;
 }
 
+
+
 // Цена скина из каталога (учитывает редкость).
 inline int CatalogPrice(int i) {
     return SkinEconomy::BasePrice(Catalog(i).rarity);
@@ -366,6 +368,25 @@ inline CaseResult OpenCase(Inventory& inv, int wallet, int caseIdx, int caseKind
     r.dropped = pick;
     r.rarity = Catalog(pick).rarity;
     return r;
+}
+
+// Оружейный скин с индексом SKIN_DEFS куплен (или выдан стартом)?
+inline bool WeaponSkinOwned(const Inventory& inv, int skinDef) {
+    const int c = WeaponCatalogIndex(skinDef);
+    return c >= 0 && inv.Owns(c);
+}
+
+// Следующий КУПЛЕННЫЙ оружейный скин в направлении dir (+1/-1) по кругу.
+// Не купленные пропускаются, поэтому переключение не выдаёт скины бесплатно.
+// Возвращает -1, если купленных нет.
+inline int NextOwnedWeaponSkin(const Inventory& inv, int cur, int dir, int count) {
+    if (count <= 0) return -1;
+    int n = cur;
+    for (int k = 0; k < count; ++k) {
+        n = ((n + dir) % count + count) % count;
+        if (WeaponSkinOwned(inv, n)) return n;
+    }
+    return -1;
 }
 
 } // namespace SkinInv
