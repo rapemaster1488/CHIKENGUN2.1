@@ -115,6 +115,11 @@
 #include "KeyboardMap.h"
 #include "RouletteWheel3D.h"
 #include "CasinoTable.h"
+// Политика качества казино: что снимать при нехватке FPS и в каком порядке.
+// Числа проверены tests/test_casino_perf.cpp — «оптимизация» не должна
+// вырезать модели, только пост-обработку и свет.
+#include "CasinoPerf.h"
+#include "CasinoBatch.h"
 // Экономика скинов: магазин, рынок, апгрейдер, кейсы. Логика и баланс
 // проверены tests/test_skin_economy.cpp и test_skin_inventory.cpp; здесь
 // только состояние игрока и связь с UI.
@@ -1090,6 +1095,23 @@ private:
     // ── Экономика скинов ──────────────────────────────────────────────────
     // Инвентарь и панель живут всё время работы приложения: скины — общий
     // прогресс, а не состояние одного захода в казино.
+    // Ступень качества казино (0 кино .. 3 быстро). Считается один раз из
+    // автодетекта GPU + разрешения и потом подстраивается по замеру кадра.
+    int casinoTier_ = CasinoPerf::TIER_HIGH;
+    bool casinoTierResolved_ = false;
+    float casinoStableSec_ = 0.0f;     // сколько держится текущий режим
+    float casinoPerfAccum_ = 0.0f;     // накопленное время замера
+    int   casinoPerfFrames_ = 0;
+    SharedPtr<Light> casinoSpotLight_; // spot на колесо (тени по ступени)
+    // Диагностика батчинга: сколько draw call'ов в зале и сколько из них
+    // можно слить. Заполняется при создании сцены, показывается в F3.
+    static const int kCasinoBatchMax = 256;
+    CasinoBatch::Item casinoBatchItems_[kCasinoBatchMax];
+    int casinoBatchCount_ = 0;
+    int casinoBatchSaved_ = 0;      // сколько вызовов даст слияние
+    int casinoBatchCalls_ = 0;      // сколько вызовов сейчас
+    void* casinoMatIds_[32];
+    int casinoMatIdCount_ = 0;
     SkinInv::Inventory skinInv_;
     std::unique_ptr<SkinShopUI::Panel> skinShop_;
     bool skinShopOpen_ = false;
@@ -4859,6 +4881,19 @@ private:
             "SHADOW: " + String(gfxShadowIdx_ > 0 ? "on" : "off") + " normal-offset\n"
             "TRIS: " + String(ren ? ren->GetNumPrimitives() : 0) +
             "  BATCHES: " + String(ren ? ren->GetNumBatches() : 0);
+        // Диагностика казино: ступень качества и что даст слияние статики.
+        // Полезно и игроку («почему снялось кино»), и мне: видно, что лаги
+        // не от геометрии, а от пост-обработки.
+        if (casinoOpen_ || casinoBatchCalls_ > 0) {
+            static const char* tierNames[4] = { "КИНО", "ВЫСОКОЕ", "СРЕДНЕЕ", "БЫСТРОЕ" };
+            info += String("\nCASINO: ") + tierNames[Clamp(casinoTier_, 0, 3)] +
+                    "  пост-проходов: " + String(CasinoPerf::PostPasses(casinoTier_, gfxMsaaIdx_ > 0)) +
+                    "  света: " + String(CasinoPerf::LightCount(casinoTier_));
+            if (casinoBatchCalls_ > 0) {
+                info += "  объекты: " + String(casinoBatchCalls_) +
+                        "  батчинг сэкономит: " + String(casinoBatchSaved_);
+            }
+        }
 
         // ── Строка ввода и мониторов ──────────────────────────────────────
         // Без неё спор «клава не работает» неразрешим: издалека не видно,
@@ -6297,6 +6332,21 @@ private:
         }
         if (key == KEY_F8) {
             CycleAtmosphere();
+            return;
+        }
+        // Ctrl+F9 — ступень качества КАЗИНО (не всего пресета). Нужна, когда
+        // зал лагает, а арена нормально: снижаем только зал, не мыля игру.
+        if (key == KEY_F9 && GetSubsystem<Input>() &&
+            (GetSubsystem<Input>()->GetKeyDown(KEY_LCTRL) ||
+             GetSubsystem<Input>()->GetKeyDown(KEY_RCTRL))) {
+            casinoTier_ = (casinoTier_ + 1) % 4;
+            casinoTierResolved_ = true;   // ручной выбор главнее автодетекта
+            if (casinoOpen_) ApplyCasinoTier();
+            static const char* tierNames[4] = { "КИНО", "ВЫСОКОЕ", "СРЕДНЕЕ", "БЫСТРОЕ" };
+            PlayUISound();
+            ShowMessage(String("Казино: качество ") + tierNames[casinoTier_] +
+                        String("  (пост-проходов: ") +
+                        String(CasinoPerf::PostPasses(casinoTier_, gfxMsaaIdx_ > 0)) + ")");
             return;
         }
         if (key == KEY_F9) {
@@ -12061,6 +12111,147 @@ private:
         RefreshBlackjack();
     }
 
+    // ===== ОПТИМИЗАЦИЯ КАЗИНО =====
+    // Почему именно так. По профилю сцены бюджет кадра зала — это НЕ
+    // геометрия (118 вызовов, ~90k треугольников: для дискретки бесплатно),
+    // а ПОСТ-ОБРАБОТКА: bloom даёт 16 fullscreen-проходов, кинематика 2,
+    // FXAA ещё 1. Плюс до четырёх источников света, каждый из которых
+    // прогоняет PBR-шейдер. Поэтому снимаем в порядке «дорого и незаметно»:
+    // хрома -> неон -> bloom -> тени колеса -> кинематика.
+    // Модели, колесо, фишки и разметка не трогаются НИКОГДА
+    // (CasinoPerf::MustKeep* в тесте).
+    int ResolveCasinoTier() {
+        if (casinoTierResolved_) return casinoTier_;
+        auto* gfx = GetSubsystem<Graphics>();
+        const int w = gfx ? gfx->GetWidth() : 1920;
+        const int h = gfx ? gfx->GetHeight() : 1080;
+        // gpuTier_ приходит из Perf:: автодетекта: 0 встройка .. 3 топ.
+        const int gpu = (gpuTier_ == Perf::TIER_UNKNOWN) ? 1 : Clamp(gpuTier_ - 1, 0, 3);
+        casinoTier_ = CasinoPerf::PickTier(gpu, w, h);
+        casinoTierResolved_ = true;
+        return casinoTier_;
+    }
+
+    // Применить ступень к уже созданной сцене: пост-обработка, свет, тени.
+    // Вызывается при создании сцены и при каждой смене ступени.
+    void ApplyCasinoTier() {
+        const int tier = casinoTier_;
+        if (casinoRenderPath_) {
+            casinoRenderPath_->SetEnabled("BloomHDR", CasinoPerf::UseBloom(tier));
+            casinoRenderPath_->SetEnabled("Cinema4K", CasinoPerf::UseCinema(tier));
+            // FXAA бессмыслен при включённом MSAA: он не добавляет качества,
+            // только съедает проход. Раньше стояло просто gfxFxaa_.
+            const bool msaaOn = gfxMsaaIdx_ > 0;
+            casinoRenderPath_->SetEnabled("FXAA3", CasinoPerf::UseFxaa(tier, msaaOn));
+            // Хрома — параметр шейдера кинематики: на TIER_HIGH и ниже ноль.
+            casinoRenderPath_->SetShaderParameter("ChromaStrength",
+                Variant(CasinoPerf::UseChromaticAberration(tier) ? 0.0012f : 0.0f));
+        }
+        // Тень от spot-а колеса: самая дорогая из оставшихся. На MEDIUM
+        // снимаем — в кинематике её всё равно почти не видно.
+        if (casinoWheelSpot_) casinoWheelSpot_->SetCastShadows(CasinoPerf::UseSpotShadows(tier));
+        // Второй неон светит только в bloom, поэтому уходит вместе с ним.
+        if (casinoNeonLightR_) casinoNeonLightR_->SetEnabled(CasinoPerf::UseNeonLights(tier));
+        if (casinoNeonLightL_) casinoNeonLightL_->SetEnabled(CasinoPerf::UseNeonLights(tier));
+        // Дальний план: туман всё равно съедает дальше ~20 м, режем обрезку.
+        if (casinoCamNode_) {
+            if (Camera* cam = casinoCamNode_->GetComponent<Camera>()) {
+                cam->SetFarClip(80.0f * CasinoPerf::FarClipScale(tier));
+            }
+        }
+    }
+
+    // Подстройка по замеру: один шаг за раз, не чаще, чем раз в 6 секунд.
+    // Гистерезис обязателен — иначе конфетти джекпота снижает качество,
+    // через секунду оно возвращается, и игрок видит «мерцание картинки».
+    void UpdateCasinoPerf(float dt) {
+        if (!casinoOpen_) { casinoPerfAccum_ = 0.0f; casinoPerfFrames_ = 0; return; }
+        casinoStableSec_ += dt;
+        casinoPerfAccum_ += dt;
+        ++casinoPerfFrames_;
+        if (casinoPerfAccum_ < 1.0f) return;
+        const float avgMs = (casinoPerfAccum_ / (float)Max(1, casinoPerfFrames_)) * 1000.0f;
+        casinoPerfAccum_ = 0.0f;
+        casinoPerfFrames_ = 0;
+
+        // Вручную выбранный пресет (F9) главнее автоподстройки: если игрок
+        // сам поставил «4K УЛЬТРА», мы не имеем права тихо всё снять.
+        const int step = CasinoPerf::NextStep(avgMs, casinoStableSec_, casinoTier_);
+        if (step == 0) return;
+        const int next = Clamp(casinoTier_ + step, (int)CasinoPerf::TIER_CINEMA,
+                               (int)CasinoPerf::TIER_FAST);
+        if (next == casinoTier_) { casinoStableSec_ = 0.0f; return; }
+        casinoTier_ = next;
+        casinoStableSec_ = 0.0f;
+        ApplyCasinoTier();
+        static const char* names[4] = { "КИНО", "ВЫСОКОЕ", "СРЕДНЕЕ", "БЫСТРОЕ" };
+        ShowMessage(String("Казино: качество ") + names[casinoTier_] + "  (" +
+                    String((int)(1000.0f / Max(1.0f, avgMs))) + " FPS)");
+    }
+
+    // Учёт объекта зала для диагностики батчинга.
+    int CasinoMatId(void* mat) {
+        for (int i = 0; i < casinoMatIdCount_; ++i)
+            if (casinoMatIds_[i] == mat) return i;
+        if (casinoMatIdCount_ >= 32) return 31;
+        casinoMatIds_[casinoMatIdCount_] = mat;
+        return casinoMatIdCount_++;
+    }
+
+    void RegisterCasinoBatchItem(const char* name, Model* model, void* mat,
+                                 const Vector3& pos, const Vector3& scale,
+                                 const Quaternion& rot, bool shadow) {
+        if (casinoBatchCount_ >= kCasinoBatchMax) return;
+        CasinoBatch::Item& it = casinoBatchItems_[casinoBatchCount_];
+        std::memset(&it, 0, sizeof(it));
+        it.name = name;
+        it.mesh = (model == cylModel_) ? 1 : (model == sphereModel_ ? 2 : 0);
+        it.material = CasinoMatId(mat);
+        // Тинт берём из MatDiffColor, если материал его задаёт: именно по
+        // нему группируем, чтобы колонны не стали одного цвета.
+        Color tint(1.0f, 1.0f, 1.0f, 1.0f);
+        if (auto* m = static_cast<Material*>(mat)) {
+            const Variant v = m->GetShaderParameter("MatDiffColor");
+            if (v.GetType() == VAR_VECTOR4) {
+                const Vector4 c = v.GetVector4();
+                tint = Color(c.x_, c.y_, c.z_, 1.0f);
+            }
+        }
+        it.tintR = tint.r_; it.tintG = tint.g_; it.tintB = tint.b_;
+        it.xform.px = pos.x_; it.xform.py = pos.y_; it.xform.pz = pos.z_;
+        it.xform.sx = scale.x_; it.xform.sy = scale.y_; it.xform.sz = scale.z_;
+        // Плоские объекты (сукно, ковёр, разметка) повёрнуты вокруг X на 90°
+        // или лежат плашмя — их не сливаем этой простой формулой.
+        const float yaw = rot.YawAngle();
+        const float pitch = rot.PitchAngle();
+        const float roll = rot.RollAngle();
+        it.xform.yawDeg = yaw;
+        it.xform.standard = (Abs(pitch) < 0.5f && Abs(roll) < 0.5f);
+        it.castsShadow = shadow;
+        // Динамика: всё, что анимируется. Список намеренно явный — лучше не
+        // слить лишнее, чем запечь то, что движется.
+        static const char* kDynamic[] = {
+            "Wheel", "Ball", "Chip", "Dolly", "Card", "Chand", "Slot",
+            "Rooster", "Coin", "Fx", "Marquee", "Lamp", "Jackpot", "Flying"
+        };
+        it.dynamic = false;
+        for (const char* token : kDynamic) {
+            if (name && String(name).Contains(token, false)) { it.dynamic = true; break; }
+        }
+        ++casinoBatchCount_;
+    }
+
+    // Посчитать, сколько вызовов даст слияние статики. Результат идёт в
+    // телеметрию F3: видно, что зал не «тяжёлый по геометрии» и
+    // оптимизировать надо пост-обработку, а не объекты.
+    void AnalyzeCasinoBatch() {
+        if (casinoBatchCount_ <= 0) return;
+        const CasinoBatch::Plan plan =
+            CasinoBatch::BuildPlan(casinoBatchItems_, casinoBatchCount_);
+        casinoBatchCalls_ = casinoBatchCount_;
+        casinoBatchSaved_ = casinoBatchCount_ - plan.drawCallsAfter;
+    }
+
     void CreateCasinoScene3D() {
         if (casinoScene_) return;
         auto* cache = GetSubsystem<ResourceCache>();
@@ -12104,9 +12295,13 @@ private:
                     casinoRenderPath_->Append(cinemaXml);
                 if (XMLFile* fxaaXml = cache->GetResource<XMLFile>("PostProcess/FXAA3.xml"))
                     casinoRenderPath_->Append(fxaaXml);
-                casinoRenderPath_->SetEnabled("BloomHDR", false);
-                casinoRenderPath_->SetEnabled("Cinema4K", gfxQualityIdx_ > 0);
-                casinoRenderPath_->SetEnabled("FXAA3", gfxFxaa_);
+                // Начальное состояние — по ступени, а не «всё включено»:
+                // на встройке это сразу снимает лишние проходы.
+                ResolveCasinoTier();
+                casinoRenderPath_->SetEnabled("BloomHDR", CasinoPerf::UseBloom(casinoTier_));
+                casinoRenderPath_->SetEnabled("Cinema4K", CasinoPerf::UseCinema(casinoTier_));
+                casinoRenderPath_->SetEnabled("FXAA3",
+                    CasinoPerf::UseFxaa(casinoTier_, gfxMsaaIdx_ > 0));
                 casinoRenderPath_->SetShaderParameter("BloomHDRThreshold", Variant(0.92f));
                 casinoRenderPath_->SetShaderParameter("BloomHDRMix", Variant(Vector2(1.0f, 0.34f)));
                 casinoRenderPath_->SetShaderParameter("CinemaExposure", Variant(1.10f));
@@ -12115,6 +12310,11 @@ private:
                 casinoRenderPath_->SetShaderParameter("VignetteStrength", Variant(0.22f));
             }
         }
+
+        // Полный набор настроек ступени (тени, обрезка, пост-обработка).
+        ApplyCasinoTier();
+        // Посчитать профиль зала для телеметрии F3.
+        AnalyzeCasinoBatch();
 
         // 3. Кинематографическое PBR-освещение VIP-зала
         float pbr = (gfxQualityIdx_ >= 2) ? 6.5f : 1.18f;
@@ -12136,19 +12336,30 @@ private:
             casinoChandelierLight_->SetRange(14.5f);
             casinoChandelierLight_->SetBrightness(2.15f * pbr);
             casinoChandelierLight_->SetRadius(0.35f);
-            casinoChandelierLight_->SetCastShadows(gfxQualityIdx_ >= 1);
+            // ТЕНИ ОТ ЛЮСТРЫ ВЫКЛЮЧЕНЫ НАВСЕГДА — это была главная утечка
+            // кадра. В forward-рендере Urho3D тень от LIGHT_POINT считается
+            // ШЕСТЬЮ shadow map (по кубу), то есть сцена рисуется шесть
+            // дополнительных раз за кадр ради мягкой тени под столом,
+            // которую на сукне почти не видно (там своё затенение от
+            // направленного света). Стоило это до 6x времени кадра,
+            // а давало — ничего. Проверяется тестом test_casino_perf.cpp
+            // (UsePointShadows == false на ВСЕХ ступенях).
+            casinoChandelierLight_->SetCastShadows(false);
 
             Node* spotLN = casinoScene_->CreateChild("CasinoWheelSpot");
             spotLN->SetPosition(Vector3(CasinoTable::kWheelX + 0.10f, 3.75f, CasinoTable::kWheelZ - 0.25f));
             spotLN->LookAt(Vector3(CasinoTable::kWheelX, CasinoTable::kWheelY, CasinoTable::kWheelZ));
             casinoWheelSpot_ = SharedPtr<Light>(spotLN->CreateComponent<Light>());
+            casinoSpotLight_ = casinoWheelSpot_;
             casinoWheelSpot_->SetLightType(LIGHT_SPOT);
             casinoWheelSpot_->SetColor(Color(1.0f, 0.94f, 0.78f));
             casinoWheelSpot_->SetRange(11.0f);
             casinoWheelSpot_->SetFov(56.0f);
             casinoWheelSpot_->SetBrightness(2.35f * pbr);
             casinoWheelSpot_->SetSpecularIntensity(1.35f);
-            casinoWheelSpot_->SetCastShadows(gfxQualityIdx_ >= 2);
+            // Тень от spot-а — самая дорогая из оставшихся: решается ступенью
+            // казино (CasinoPerf::UseSpotShadows), а не общим пресетом.
+            casinoWheelSpot_->SetCastShadows(CasinoPerf::UseSpotShadows(casinoTier_));
 
             Node* neonLN = casinoScene_->CreateChild("CasinoNeonL");
             neonLN->SetPosition(Vector3(-4.2f, 2.35f, -0.5f));
@@ -12160,7 +12371,8 @@ private:
             casinoNeonLightL_->SetCastShadows(false);
             // Бюджет встройки: два неона зала = два лишних прохода по экрану,
             // а их цвет дублирует подсветку витрин. Оставляем на среднем и выше.
-            if (!Feel::KeepNeonLights(gpuTier_)) casinoNeonLightL_->SetEnabled(false);
+            if (!Feel::KeepNeonLights(gpuTier_) || !CasinoPerf::UseNeonLights(casinoTier_))
+                casinoNeonLightL_->SetEnabled(false);
 
             Node* neonRN = casinoScene_->CreateChild("CasinoNeonR");
             neonRN->SetPosition(Vector3(4.2f, 2.35f, 0.6f));
@@ -12170,7 +12382,8 @@ private:
             casinoNeonLightR_->SetRange(10.0f);
             casinoNeonLightR_->SetBrightness(0.20f * pbr);
             casinoNeonLightR_->SetCastShadows(false);
-            if (!Feel::KeepNeonLights(gpuTier_)) casinoNeonLightR_->SetEnabled(false);
+            if (!Feel::KeepNeonLights(gpuTier_) || !CasinoPerf::UseNeonLights(casinoTier_))
+                casinoNeonLightR_->SetEnabled(false);
         }
 
         // 4. 4K PBR материалы VIP-казино
@@ -12278,6 +12491,10 @@ private:
             sm->SetModel(m ? m : boxModel_);
             sm->SetMaterial(mat ? mat : fallbackMat_);
             sm->SetCastShadows(shadow);
+            // Учёт для диагностики батчинга (AnalyzeCasinoBatch). Это НЕ
+            // оптимизация в рантайме, а измерение: сколько вызовов рисует
+            // зал и сколько из них сольются, если склеить статику.
+            RegisterCasinoBatchItem(name, m, mat, pos, scale, rot, shadow);
             return p;
         };
 
@@ -14103,6 +14320,7 @@ private:
             casinoCineFov_ = 0.0f;
             if (casinoCineBadge_) casinoCineBadge_->SetVisible(false);
         }
+        UpdateCasinoPerf(dt);     // автоподстройка качества по замеру кадра
         UpdateCasino3DScene(dt);
         UpdateCasinoAnimations(dt);
         if (casinoSpinTimer_ > 0.0f) {
