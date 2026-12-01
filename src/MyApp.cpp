@@ -129,6 +129,8 @@
 #include "PerfTier.h"
 #include "Feel.h"
 #include "CombatCore.h"
+#include "CasinoRng.h"
+#include "RouletteSim.h"
 #include "BanyaUv.h"
 #include "MaterialTier.h"
 #include "ArcadeGames.h"
@@ -1153,6 +1155,11 @@ private:
     float casinoBallDropProg_ = 0.0f;
     int   casinoBallTargetSector_ = 0;
     bool  casinoBallSettled_ = true;
+    // Честный RNG казино (xoshiro256**, сид из энтропии) и физическая траектория текущего спина.
+    Casino::Rng casinoRng_;
+    RouletteSim::Track casinoTrack_;
+    bool  casinoTrackValid_ = false;
+    float casinoTrackBaseWheel_ = 0.0f;
     float casinoSlotAngle_[3] = { 300.0f, 60.0f, 240.0f };
     float casinoSlotStartAngle_[3] = { 0.0f, 0.0f, 0.0f };
     float casinoSlotTargetAngle_[3] = { 300.0f, 60.0f, 240.0f };
@@ -1762,6 +1769,7 @@ public:
     void Start() override {
         // Инициализация случайных чисел
         srand((unsigned int)time(nullptr));
+        casinoRng_.Seed(Casino::EntropySeed());
 
         // Фикс "Failed to add resource path 'Data'/'CoreData'".
         // Application уже добавил абсолютный путь Data/ (от exeDir или cwd).
@@ -12042,7 +12050,6 @@ private:
     bool blackjackMode_ = false, blackjackActive_ = false;
     Casino::Card blackjackDeck_[52], blackjackPlayer_[12], blackjackDealer_[12];
     int blackjackNext_ = 0, blackjackP_ = 0, blackjackD_ = 0, blackjackBet_ = 0;
-    uint32_t blackjackRng_ = 0xB1ACu;
     SharedPtr<Node> blackjackCards_;
     SharedPtr<Node> tableChip_;
     float miniOrbit_ = 0.0f;
@@ -12143,8 +12150,7 @@ private:
             casinoBalance_ -= blackjackBet_;
             ++casinoSessionSpins_;
             Casino::MakeDeck(blackjackDeck_);
-            blackjackRng_ ^= static_cast<uint32_t>(timeAcc_ * 1000.0f);
-            Casino::ShuffleDeck(blackjackDeck_, 52, blackjackRng_);
+            Casino::ShuffleDeck(blackjackDeck_, 52, casinoRng_);
             shownPlayerCards_ = shownDealerCards_ = 0; shownDealerHidden_ = false;
             blackjackNext_ = 0; blackjackP_ = blackjackD_ = 0;
             for (int i = 0; i < 2; ++i) {
@@ -13515,6 +13521,18 @@ private:
             const float progIn = casinoCineActive_
                 ? CasinoCine::TrackProgress(prog, casinoCineT_, casinoCineSpin_)
                 : prog;
+            if (casinoTrackValid_) {
+                // Колесо и шарик проигрывают симулированную траекторию (та же физика, что дала исход).
+                const float elapsed = Clamp(casinoSpinDur_ - casinoSpinTimer_, 0.0f, casinoSpinDur_);
+                const RouletteSim::Frame fr = RouletteSim::SampleAt(casinoTrack_, elapsed);
+                const RouletteSim::Frame ahead = RouletteSim::SampleAt(casinoTrack_, elapsed + 1.0f / 60.0f);
+                casinoWheelVel_ = (ahead.wheelDeg - fr.wheelDeg) * 60.0f;
+                casinoWheelAngle_ = fmodf(casinoTrackBaseWheel_ + fr.wheelDeg, 360.0f);
+                casinoBallSettled_ = fr.locked;
+                casinoBallAngle_ = casinoWheelAngle_ + fr.ballRelDeg;
+                if (casinoBallNode_) casinoBallNode_->SetPosition(
+                    Vector3(0.0f, fr.ballY - Wheel3D::kBallTrackY, fr.ballRadius));
+            } else {
             casinoWheelVel_ = Lerp(245.0f, 34.0f, CasinoEaseOutCubic(progIn));
             casinoWheelAngle_ = fmodf(casinoWheelAngle_ + casinoWheelVel_ * dt, 360.0f);
 
@@ -13543,6 +13561,7 @@ private:
                 if (casinoBallNode_) casinoBallNode_->SetPosition(
                     Vector3(0.0f, Wheel3D::kBallPocketY - Wheel3D::kBallTrackY,
                             Wheel3D::kBallPocketRadius));
+            }
             }
         } else {
             casinoWheelVel_ = Lerp(casinoWheelVel_, 18.0f, Clamp(dt * 2.5f, 0.0f, 1.0f));
@@ -14304,7 +14323,7 @@ private:
 
         if (casinoSlotsMode_) {
             for (int r = 0; r < 3; ++r) {
-                slotPendingReels_[r] = rand() % Casino::SYM_COUNT;
+                slotPendingReels_[r] = (int)casinoRng_.Below(Casino::SYM_COUNT);
                 casinoSlotStartAngle_[r] = casinoSlotAngle_[r];
                 casinoSlotTargetAngle_[r] = (float)slotPendingReels_[r] * 60.0f;
                 casinoSlotStopped_[r] = false;
@@ -14329,10 +14348,15 @@ private:
             casinoLeverPull_ = 1.0f;
             PlayCasinoSound(casinoChipSound_, 0.85f);
         } else {
-            casinoPendingResult_ = rand() % 37;
-            casinoBallTargetSector_ = Casino::WheelIndexForNumber(casinoPendingResult_);
+            // Исход — результат физики колеса и шарика (RouletteSim.h), а не выбор
+            // числа заранее. Анимация ниже проигрывает эту же траекторию.
+            casinoTrack_ = RouletteSim::Simulate(casinoRng_);
+            casinoTrackValid_ = true;
+            casinoTrackBaseWheel_ = casinoWheelAngle_;
+            casinoPendingResult_ = casinoTrack_.number;
+            casinoBallTargetSector_ = casinoTrack_.sector;
             casinoBallSettled_ = false;
-            casinoSpinDur_ = 2.85f;
+            casinoSpinDur_ = casinoTrack_.duration;
             casinoSpinTimer_ = casinoSpinDur_;
             // Взводим кинематику: подлёт к колесу -> слежение за шариком ->
             // крупное число -> возврат в полный вид зала.
@@ -14576,7 +14600,7 @@ private:
             casinoBet_.number = Casino::ClampNumber(casinoBet_.number - 1); UpdateCasinoVisuals(); PlayUISound(); return;
         }
         if (key == KEY_R) {
-            casinoBet_.number = rand() % 37; UpdateCasinoVisuals(); PlayUISound(); return;
+            casinoBet_.number = (int)casinoRng_.Below(37); UpdateCasinoVisuals(); PlayUISound(); return;
         }
         if (key == KEY_T) {
             casinoBalance_ += 5000; SaveSettingsFile();

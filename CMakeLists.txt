@@ -68,6 +68,16 @@ else()
 endif()
 add_test(NAME CombatCore COMMAND test_combat_core)
 
+# 7. Рулетка: физика колеса и шарика + честный RNG (исход из симуляции, не rand()).
+add_executable(test_roulette_sim tests/test_roulette_sim.cpp)
+target_include_directories(test_roulette_sim PRIVATE src)
+if(MSVC)
+    target_compile_options(test_roulette_sim PRIVATE /O2 /W3 /EHsc /UNDEBUG)
+else()
+    target_compile_options(test_roulette_sim PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME RouletteSim COMMAND test_roulette_sim)
+
 # 6. Раскладка 3D-колеса рулетки: 37 лунок, номера над своими карманами и
 #    шарик, который физически может упасть с дорожки внутрь.
 add_executable(test_roulette_wheel3d tests/test_roulette_wheel3d.cpp)

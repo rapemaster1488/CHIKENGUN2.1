@@ -10,6 +10,8 @@
 #include <cstdint>
 #include <vector>
 
+#include "CasinoRng.h"
+
 namespace Casino {
 
 enum BetType : int {
@@ -409,6 +411,15 @@ inline void ShuffleDeck(Card* deck, int count, uint32_t& rngState) {
         x ^= x << 13; x ^= x >> 17; x ^= x << 5;
         rngState = x ? x : 0xB1ACu;
         int j = (int)(rngState % (uint32_t)(i + 1));
+        Card tmp = deck[i]; deck[i] = deck[j]; deck[j] = tmp;
+    }
+}
+
+// Тасование Фишера–Йейтса на сильном RNG (несмещённая выборка индекса).
+inline void ShuffleDeck(Card* deck, int count, Rng& rng) {
+    if (!deck || count < 2) return;
+    for (int i = count - 1; i > 0; --i) {
+        const int j = (int)rng.Below((uint32_t)(i + 1));
         Card tmp = deck[i]; deck[i] = deck[j]; deck[j] = tmp;
     }
 }
