@@ -126,6 +126,7 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME ChipAtlas COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_chip_atlas.py")
     add_test(NAME PbrParams COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_pbr_params.py")
     add_test(NAME CasinoUiThrottle COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_casino_ui_throttle.py")
+    add_test(NAME CasinoBeauty COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_casino_beauty.py")
     add_test(NAME UrhoAppleCpuPatch
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_urho_apple_cpu_patch.py")
 endif()
