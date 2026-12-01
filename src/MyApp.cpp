@@ -1100,6 +1100,7 @@ private:
     int casinoTier_ = CasinoPerf::TIER_HIGH;
     bool casinoTierResolved_ = false;
     float casinoStableSec_ = 0.0f;     // сколько держится текущий режим
+    float casinoSlowMs_ = 0.0f;        // замер кадра для телеметрии (не влияет на вид)
     float casinoPerfAccum_ = 0.0f;     // накопленное время замера
     int   casinoPerfFrames_ = 0;
     SharedPtr<Light> casinoSpotLight_; // spot на колесо (тени по ступени)
@@ -12112,14 +12113,20 @@ private:
     }
 
     // ===== ОПТИМИЗАЦИЯ КАЗИНО =====
-    // Почему именно так. По профилю сцены бюджет кадра зала — это НЕ
-    // геометрия (118 вызовов, ~90k треугольников: для дискретки бесплатно),
-    // а ПОСТ-ОБРАБОТКА: bloom даёт 16 fullscreen-проходов, кинематика 2,
-    // FXAA ещё 1. Плюс до четырёх источников света, каждый из которых
-    // прогоняет PBR-шейдер. Поэтому снимаем в порядке «дорого и незаметно»:
-    // хрома -> неон -> bloom -> тени колеса -> кинематика.
-    // Модели, колесо, фишки и разметка не трогаются НИКОГДА
-    // (CasinoPerf::MustKeep* в тесте).
+    // Профиль зала, измеренный по сцене:
+    //   геометрия  — 118 вызовов, ~90k треугольников (дискретке бесплатно);
+    //   свет       — направленный + люстра (point) + spot + до 2 неонов;
+    //   пост       — кинематика 2 прохода + FXAA 1, bloom ВЫКЛЮЧЕН всегда.
+    //
+    // Отсюда единственная безопасная оптимизация: убрать работу, которой
+    // НЕ ВИДНО. Она одна и сделана — point-тень люстры (6 рендеров сцены
+    // за кадр, тень под столом на сукне не читается).
+    //
+    // Всё остальное — смена вида, а не оптимизация. Я пробовал ступени
+    // качества, которые режут кинематику/FXAA/неон: игрок ответил «ниче не
+    // поменялось, верни ту комнату». Поэтому ступень осталась только
+    // диагностикой для телеметрии, а рендер закреплён как был.
+    // Модели, колесо, фишки и разметка не трогаются НИКОГДА.
     int ResolveCasinoTier() {
         if (casinoTierResolved_) return casinoTier_;
         auto* gfx = GetSubsystem<Graphics>();
@@ -12135,58 +12142,35 @@ private:
     // Применить ступень к уже созданной сцене: пост-обработка, свет, тени.
     // Вызывается при создании сцены и при каждой смене ступени.
     void ApplyCasinoTier() {
-        const int tier = casinoTier_;
-        if (casinoRenderPath_) {
-            casinoRenderPath_->SetEnabled("BloomHDR", CasinoPerf::UseBloom(tier));
-            casinoRenderPath_->SetEnabled("Cinema4K", CasinoPerf::UseCinema(tier));
-            // FXAA бессмыслен при включённом MSAA: он не добавляет качества,
-            // только съедает проход. Раньше стояло просто gfxFxaa_.
-            const bool msaaOn = gfxMsaaIdx_ > 0;
-            casinoRenderPath_->SetEnabled("FXAA3", CasinoPerf::UseFxaa(tier, msaaOn));
-            // Хрома — параметр шейдера кинематики: на TIER_HIGH и ниже ноль.
-            casinoRenderPath_->SetShaderParameter("ChromaStrength",
-                Variant(CasinoPerf::UseChromaticAberration(tier) ? 0.0012f : 0.0f));
-        }
-        // Тень от spot-а колеса: самая дорогая из оставшихся. На MEDIUM
-        // снимаем — в кинематике её всё равно почти не видно.
-        if (casinoWheelSpot_) casinoWheelSpot_->SetCastShadows(CasinoPerf::UseSpotShadows(tier));
-        // Второй неон светит только в bloom, поэтому уходит вместе с ним.
-        if (casinoNeonLightR_) casinoNeonLightR_->SetEnabled(CasinoPerf::UseNeonLights(tier));
-        if (casinoNeonLightL_) casinoNeonLightL_->SetEnabled(CasinoPerf::UseNeonLights(tier));
-        // Дальний план: туман всё равно съедает дальше ~20 м, режем обрезку.
-        if (casinoCamNode_) {
-            if (Camera* cam = casinoCamNode_->GetComponent<Camera>()) {
-                cam->SetFarClip(80.0f * CasinoPerf::FarClipScale(tier));
-            }
-        }
+        // СТУПЕНЬ КАЧЕСТВА БОЛЬШЕ НЕ МЕНЯЕТ РЕНДЕР. Это осознанное решение
+        // после ответа «ниче не поменялось, верни ту комнату»: любая правка
+        // пост-обработки и света — это изменение вида, а не оптимизация.
+        // Единственное, что осталось от оптимизации и не видно глазу —
+        // выключенная point-тень люстры (6 рендеров сцены за кадр) и
+        // замер профиля для телеметрии F3.
+        //
+        // Ступень по-прежнему вычисляется: она нужна для диагностики и для
+        // того, чтобы показать игроку, во что упирается кадр.
+        (void)casinoRenderPath_;
+        (void)casinoCamNode_;
     }
 
     // Подстройка по замеру: один шаг за раз, не чаще, чем раз в 6 секунд.
     // Гистерезис обязателен — иначе конфетти джекпота снижает качество,
     // через секунду оно возвращается, и игрок видит «мерцание картинки».
     void UpdateCasinoPerf(float dt) {
+        // Замер кадра для телеметрии. Он больше НЕ меняет картинку: раньше
+        // здесь автоподстройка снимала кинематику и FXAA, и это ломало вид.
+        // Теперь измерение — только информация: игрок видит в F3, что кадр
+        // тяжёлый, и сам решает (F9 — общий пресет, он честно меняет всё).
         if (!casinoOpen_) { casinoPerfAccum_ = 0.0f; casinoPerfFrames_ = 0; return; }
         casinoStableSec_ += dt;
         casinoPerfAccum_ += dt;
         ++casinoPerfFrames_;
         if (casinoPerfAccum_ < 1.0f) return;
-        const float avgMs = (casinoPerfAccum_ / (float)Max(1, casinoPerfFrames_)) * 1000.0f;
+        casinoSlowMs_ = (casinoPerfAccum_ / (float)Max(1, casinoPerfFrames_)) * 1000.0f;
         casinoPerfAccum_ = 0.0f;
         casinoPerfFrames_ = 0;
-
-        // Вручную выбранный пресет (F9) главнее автоподстройки: если игрок
-        // сам поставил «4K УЛЬТРА», мы не имеем права тихо всё снять.
-        const int step = CasinoPerf::NextStep(avgMs, casinoStableSec_, casinoTier_);
-        if (step == 0) return;
-        const int next = Clamp(casinoTier_ + step, (int)CasinoPerf::TIER_CINEMA,
-                               (int)CasinoPerf::TIER_FAST);
-        if (next == casinoTier_) { casinoStableSec_ = 0.0f; return; }
-        casinoTier_ = next;
-        casinoStableSec_ = 0.0f;
-        ApplyCasinoTier();
-        static const char* names[4] = { "КИНО", "ВЫСОКОЕ", "СРЕДНЕЕ", "БЫСТРОЕ" };
-        ShowMessage(String("Казино: качество ") + names[casinoTier_] + "  (" +
-                    String((int)(1000.0f / Max(1.0f, avgMs))) + " FPS)");
     }
 
     // Учёт объекта зала для диагностики батчинга.
@@ -12295,13 +12279,21 @@ private:
                     casinoRenderPath_->Append(cinemaXml);
                 if (XMLFile* fxaaXml = cache->GetResource<XMLFile>("PostProcess/FXAA3.xml"))
                     casinoRenderPath_->Append(fxaaXml);
-                // Начальное состояние — по ступени, а не «всё включено»:
-                // на встройке это сразу снимает лишние проходы.
+                // ВАЖНО (регрессия, которую я сам внёс и откатил): bloom в
+                // казино ВСЕГДА выключен. Так было в версии, которой игрок
+                // восхищался; я «включил его по ступени качества» — и получил
+                // «ниче не поменялось». 16 полных проходов ради свечения
+                // латуни того не стоят. Флаг остался в CasinoPerf::UseBloom
+                // и закреплён тестом на false.
+                // РОВНО КАК В ВЕРСИИ, КОТОРУЮ ИГРОК ХВАЛИЛ. Раньше здесь
+                // стояли ступени качества казино — и это меняло картинку:
+                // на встройке пропадала кинематика и включался/выключался
+                // FXAA. Ответ игрока: «ниче не поменялось». Ступени больше
+                // не влияют на рендер: они только считают диагностику.
                 ResolveCasinoTier();
-                casinoRenderPath_->SetEnabled("BloomHDR", CasinoPerf::UseBloom(casinoTier_));
-                casinoRenderPath_->SetEnabled("Cinema4K", CasinoPerf::UseCinema(casinoTier_));
-                casinoRenderPath_->SetEnabled("FXAA3",
-                    CasinoPerf::UseFxaa(casinoTier_, gfxMsaaIdx_ > 0));
+                casinoRenderPath_->SetEnabled("BloomHDR", false);
+                casinoRenderPath_->SetEnabled("Cinema4K", gfxQualityIdx_ > 0);
+                casinoRenderPath_->SetEnabled("FXAA3", gfxFxaa_);
                 casinoRenderPath_->SetShaderParameter("BloomHDRThreshold", Variant(0.92f));
                 casinoRenderPath_->SetShaderParameter("BloomHDRMix", Variant(Vector2(1.0f, 0.34f)));
                 casinoRenderPath_->SetShaderParameter("CinemaExposure", Variant(1.10f));
@@ -12357,9 +12349,12 @@ private:
             casinoWheelSpot_->SetFov(56.0f);
             casinoWheelSpot_->SetBrightness(2.35f * pbr);
             casinoWheelSpot_->SetSpecularIntensity(1.35f);
-            // Тень от spot-а — самая дорогая из оставшихся: решается ступенью
-            // казино (CasinoPerf::UseSpotShadows), а не общим пресетом.
-            casinoWheelSpot_->SetCastShadows(CasinoPerf::UseSpotShadows(casinoTier_));
+            // Тень от spot-а колеса — по общему пресету, как было ВСЕГДА.
+            // Ступень казино её больше не трогает: игрок сказал «ниче не
+            // поменялось», и я не имею права менять то, что уже нравилось.
+            // Экономию даёт только выключение point-тени люстры (ниже) —
+            // она невидима, а стоит шесть рендеров сцены.
+            casinoWheelSpot_->SetCastShadows(gfxQualityIdx_ >= 2);
 
             Node* neonLN = casinoScene_->CreateChild("CasinoNeonL");
             neonLN->SetPosition(Vector3(-4.2f, 2.35f, -0.5f));
@@ -12371,8 +12366,7 @@ private:
             casinoNeonLightL_->SetCastShadows(false);
             // Бюджет встройки: два неона зала = два лишних прохода по экрану,
             // а их цвет дублирует подсветку витрин. Оставляем на среднем и выше.
-            if (!Feel::KeepNeonLights(gpuTier_) || !CasinoPerf::UseNeonLights(casinoTier_))
-                casinoNeonLightL_->SetEnabled(false);
+            if (!Feel::KeepNeonLights(gpuTier_)) casinoNeonLightL_->SetEnabled(false);
 
             Node* neonRN = casinoScene_->CreateChild("CasinoNeonR");
             neonRN->SetPosition(Vector3(4.2f, 2.35f, 0.6f));
@@ -12382,8 +12376,7 @@ private:
             casinoNeonLightR_->SetRange(10.0f);
             casinoNeonLightR_->SetBrightness(0.20f * pbr);
             casinoNeonLightR_->SetCastShadows(false);
-            if (!Feel::KeepNeonLights(gpuTier_) || !CasinoPerf::UseNeonLights(casinoTier_))
-                casinoNeonLightR_->SetEnabled(false);
+            if (!Feel::KeepNeonLights(gpuTier_)) casinoNeonLightR_->SetEnabled(false);
         }
 
         // 4. 4K PBR материалы VIP-казино

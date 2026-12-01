@@ -90,18 +90,40 @@ def main():
         "политика запрета point-shadows зафиксирована в модуле",
     )
 
-    print("== 3. Ступень качества применяется к сцене ==")
+    print("== 3. Ступень качества НЕ трогает вид зала ==")
+    # РЕГРЕССИЯ, КОТОРУЮ Я ВНЁС И ОТКАТИЛ. Я сделал «ступени качества»,
+    # которые режут кинематику и FXAA по замеру кадра. Игрок ответил:
+    # «ниче не поменялось, верни ту комнату». Вывод: автоподстройка вида —
+    # это не оптимизация, а изменение картинки без спроса.
     apply_tier = body_of(src, "void ApplyCasinoTier()")
-    check("casinoRenderPath_->SetEnabled(\"BloomHDR\"" in apply_tier,
-          "ступень управляет bloom")
-    check("casinoRenderPath_->SetEnabled(\"Cinema4K\"" in apply_tier,
-          "ступень управляет кинематикой")
-    check("casinoWheelSpot_->SetCastShadows" in apply_tier,
-          "ступень управляет тенями колеса")
-    check("SetFarClip" in apply_tier,
-          "ступень управляет дальностью обрезки")
-    check("ApplyCasinoTier();" in src and src.count("ApplyCasinoTier()") >= 2,
-          "ApplyCasinoTier вызывается и при создании, и при смене ступени")
+    check(apply_tier != "", "функция ApplyCasinoTier найдена")
+    check('SetEnabled("Cinema4K"' not in apply_tier,
+          "ступень не выключает кинематику (это была регрессия)")
+    check('SetEnabled("FXAA3"' not in apply_tier,
+          "ступень не выключает FXAA (это была регрессия)")
+    check("SetCastShadows" not in apply_tier,
+          "ступень не трогает тени (это была регрессия)")
+    check("SetFarClip" not in apply_tier,
+          "ступень не режет дальность (это была регрессия)")
+
+    # Автоподстройка не должна применять ступень к рендеру.
+    perf = body_of(src, "void UpdateCasinoPerf(float")
+    check(perf != "", "функция UpdateCasinoPerf найдена")
+    check("ApplyCasinoTier()" not in perf,
+          "замер кадра не меняет картинку автоматически")
+
+    print("== 3b. Пост-обработка казино закреплена как была ==")
+    # Bloom в казино выключен ЖЁСТКО — так было в версии, которую хвалили.
+    check('casinoRenderPath_->SetEnabled("BloomHDR", false)' in src,
+          "bloom в казино выключен константой, а не по ступени")
+    check('casinoRenderPath_->SetEnabled("Cinema4K", gfxQualityIdx_ > 0)' in src,
+          "кинематика в казино — по общему пресету, как было")
+    check('casinoRenderPath_->SetEnabled("FXAA3", gfxFxaa_)' in src,
+          "FXAA в казино — по общему пресету, как было")
+    check('casinoChandelierLight_->SetCastShadows(false)' in src,
+          "единственная правка света — выключенная point-тень люстры")
+    check("KeepNeonLights(gpuTier_)" in src and "UseNeonLights(casinoTier_)" not in src,
+          "неон управляется автодетектом GPU, а не ступенью")
 
     print("== 4. «Оптимизация» не вырезает геометрию ==")
     # Защита от повтора истории «визуал откатился до v1»: объекты зала
