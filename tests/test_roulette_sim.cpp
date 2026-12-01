@@ -75,6 +75,14 @@ int main() {
             sumDur += tr.duration;
         }
         std::printf("  длительность: средн. %.2f с, мин %.2f, макс %.2f\n", sumDur / N, minDur, maxDur);
+        // Хвост: длинные спины должны быть редкостью (иначе игрок ждёт вечно).
+        int longSpins = 0;
+        for (int i = 0; i < N; ++i) {
+            Casino::Rng r(SeedFor(100000u + (uint64_t)i));
+            if (Simulate(r).duration > 4.5f) ++longSpins;
+        }
+        std::printf("  спинов дольше 4.5 с: %.2f%%\n", 100.0 * longSpins / N);
+        check(longSpins * 100 < N * 2, "спинов дольше 4.5 с меньше 2%");
         check(timeouts == 0, "ни один шарик не упёрся в предохранитель");
         check(minDur >= 1.8, "спин не короче 1.8 с (анимация успевает за физикой)");
         check(maxDur <= 7.5, "спин не длиннее 7.5 с");
