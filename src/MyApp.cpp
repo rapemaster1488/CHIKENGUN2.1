@@ -131,6 +131,7 @@
 #include "CombatCore.h"
 #include "CasinoRng.h"
 #include "GameBalance.h"
+#include "Economy.h"
 #include "RouletteSim.h"
 
 // Общий генератор для косметики и игровых разбросов (вместо rand()).
@@ -1161,6 +1162,11 @@ private:
     Casino::Rng casinoRng_;
     RouletteSim::Track casinoTrack_;
     size_t casinoEventIdx_ = 0;   // следующий непроигранный удар шарика
+    // Экономика (виртуальные кредиты): награды за раунд, ежедневный бонус, помощь.
+    int econRoundEarned_ = 0;     // сколько уже заработано в текущей волне (против фарма)
+    int econDailyDay_ = 0;        // день последнего ежедневного бонуса (дни с эпохи)
+    int econDailyStreak_ = 0;     // серия дней подряд
+    int econRescueDay_ = 0;       // день последней помощи при банкротстве
     bool  casinoTrackValid_ = false;
     float casinoTrackBaseWheel_ = 0.0f;
     float casinoSlotAngle_[3] = { 300.0f, 60.0f, 240.0f };
@@ -1857,6 +1863,7 @@ public:
         // Пользовательские настройки графики/звука (settings.ini) + 4K движок
         LoadSettingsFile();
         ApplyStartupRecovery();
+        ApplyDailyBonus();   // после последней загрузки, иначе бонус перезапишется
         // Класс железа определяем ДО первого кадра: на встройке сразу уходим на
         // низкий пресет и 1600x900, а не ждём двух секунд лагов от adaptive quality.
         // Если игрок уже сохранял настройки graphics в settings.ini — не трогаем.
@@ -9609,6 +9616,9 @@ private:
             banyaBonusCredits_ = Clamp(XmlGetInt(prog, "banyaCredits", 0), 0, 50000);
         if (prog.HasAttribute("casinoBalance"))
             casinoBalance_ = Clamp(XmlGetInt(prog, "casinoBalance", casinoBalance_), 0, 100000000);
+        if (prog.HasAttribute("econDailyDay")) econDailyDay_ = Clamp(XmlGetInt(prog, "econDailyDay", 0), 0, 100000000);
+        if (prog.HasAttribute("econDailyStreak")) econDailyStreak_ = Clamp(XmlGetInt(prog, "econDailyStreak", 0), 0, 7);
+        if (prog.HasAttribute("econRescueDay")) econRescueDay_ = Clamp(XmlGetInt(prog, "econRescueDay", 0), 0, 100000000);
         if (prog.HasAttribute("casinoWins"))
             casinoWins_ = Max(0, XmlGetInt(prog, "casinoWins", casinoWins_));
         if (prog.HasAttribute("casinoLosses"))
@@ -9674,6 +9684,9 @@ private:
         XmlSetInt(prog, "banyaBuff",     banyaBuffTier_);
         XmlSetInt(prog, "banyaCredits",  banyaBonusCredits_);
         XmlSetInt(prog, "casinoBalance", casinoBalance_);
+        XmlSetInt(prog, "econDailyDay", econDailyDay_);
+        XmlSetInt(prog, "econDailyStreak", econDailyStreak_);
+        XmlSetInt(prog, "econRescueDay", econRescueDay_);
         XmlSetInt(prog, "casinoWins",    casinoWins_);
         XmlSetInt(prog, "casinoLosses",  casinoLosses_);
         XmlSetInt(prog, "casinoMaxWin",  casinoMaxWin_);
@@ -10645,7 +10658,60 @@ private:
         return E_MELEE;
     }
 
+    // ── Экономика: виртуальные кредиты ─────────────────────────────────────
+    static int EconToday() { return (int)(time(nullptr) / 86400); }
+
+    void ApplyDailyBonus() {
+        int streak = 0;
+        const int today = EconToday();
+        const int amount = Economy::DailyBonus(econDailyDay_, today, econDailyStreak_, streak);
+        if (amount <= 0) return;
+        casinoBalance_ = Economy::Credit(casinoBalance_, amount);
+        econDailyDay_ = today;
+        econDailyStreak_ = streak;
+        SaveSettingsFile();
+        ShowMessage("Ежедневный бонус +" + String(amount) + " ¤  •  серия " + String(streak) + " дн.");
+    }
+
+    // Начисляет награду за убийство с учётом потолка раунда.
+    void AwardKill(int scoreValue, bool headshot, bool boss) {
+        Economy::KillInput ki;
+        ki.scoreValue = scoreValue;
+        ki.headshot = headshot;
+        ki.boss = boss;
+        ki.combo = Max(1, comboCount_);
+        ki.wave = Max(1, waveNum_);
+        const int want = Economy::KillReward(ki);
+        const int got = Economy::CappedReward(econRoundEarned_, want, ki.wave);
+        if (got <= 0) return;
+        econRoundEarned_ += got;
+        casinoBalance_ = Economy::Credit(casinoBalance_, got);
+        if (boss) ShowMessage("БОСС повержен  +" + String(got) + " ¤");
+    }
+
+    // Помощь при банкротстве: кнопка казино. Возвращает false, если сейчас недоступна.
+    bool ClaimRescue() {
+        const int today = EconToday();
+        const int amount = Economy::RescueAmount(casinoBalance_, econRescueDay_, today);
+        if (amount <= 0) {
+            ShowMessage("Помощь: только при балансе ниже " + String(Economy::kRescueThreshold) +
+                        " ¤ и раз в сутки");
+            return false;
+        }
+        casinoBalance_ = Economy::Credit(casinoBalance_, amount);
+        econRescueDay_ = today;
+        SaveSettingsFile();
+        return true;
+    }
+
     void SpawnWave() {
+        // Зачистка предыдущей волны: бонус и новый лимит наград.
+        if (waveNum_ >= 1) {
+            const int bonus = Economy::WaveClearBonus(waveNum_);
+            casinoBalance_ = Economy::Credit(casinoBalance_, bonus);
+            ShowMessage("ВОЛНА " + String(waveNum_) + " ЗАЧИЩЕНА  +" + String(bonus) + " ¤");
+        }
+        econRoundEarned_ = 0;
         ++waveNum_;
         activeMutator_ = Cyber::PickWaveMutator(waveNum_, RandMod(97));
         const Cyber::MutatorInfo& mut = Cyber::GetMutatorInfo(activeMutator_);
@@ -11328,6 +11394,7 @@ private:
             Vector3 deathPos = n ? n->GetPosition() : Vector3::ZERO;
             EnemyType killedType = e.type_;
             int scoreVal = e.scoreValue_;
+            AwardKill(scoreVal, isHeadshot, killedType == E_BOSS);
             if (n) {
                 CreateExplosionEffect(deathPos);
                 CreateFeatherBurst(deathPos, killedType);   // курица «взрывается» перьями
@@ -14188,7 +14255,7 @@ private:
         // Ряд 2 кнопок: Главная кнопка КРУТИТЬ + Пополнение + История
         int r2y = S(90);
         casinoSpinButton_  = SharedPtr<BorderImage>(makeGlassBtn(botBar, S(18), r2y, botW - S(290), S(50), "КРУТИТЬ 3D-РУЛЕТКУ [SPACE]", Color(0.76f, 0.48f, 0.06f, 0.96f), 18));
-        casinoTopupButton_ = SharedPtr<BorderImage>(makeGlassBtn(botBar, botW - S(260), r2y, S(242), S(50), "+5000 ¤", Color(0.10f, 0.42f, 0.24f, 0.94f), 13));
+        casinoTopupButton_ = SharedPtr<BorderImage>(makeGlassBtn(botBar, botW - S(260), r2y, S(242), S(50), "ПОМОЩЬ (<200 ¤)", Color(0.10f, 0.42f, 0.24f, 0.94f), 13));
 
         casinoHistoryText_ = botBar->CreateChild<Text>();
         casinoHistoryText_->SetFont(font_, SF(13));
@@ -14630,7 +14697,7 @@ private:
             casinoBet_.number = (int)casinoRng_.Below(37); UpdateCasinoVisuals(); PlayUISound(); return;
         }
         if (key == KEY_T) {
-            casinoBalance_ += 5000; SaveSettingsFile();
+            if (!ClaimRescue()) return;
             PlayCasinoSound(casinoJackpotSound_, 0.65f);
             SpawnCasinoJackpotBurst(casinoSlotsMode_ ? Vector3(-1.05f, 1.05f, 3.20f) : Vector3(0.0f, 1.25f, 0.0f), 24, false);
             UpdateCasinoVisuals();
@@ -14733,7 +14800,7 @@ private:
             UpdateCasinoVisuals(); PlayCasinoSound(casinoChipSound_, 0.85f); return;
         }
         if (HitUIElement(casinoTopupButton_.Get(), mp)) {
-            casinoBalance_ += 5000; SaveSettingsFile();
+            if (!ClaimRescue()) return;
             PlayCasinoSound(casinoJackpotSound_, 0.65f);
             SpawnCasinoJackpotBurst(casinoSlotsMode_ ? Vector3(-3.05f, 1.05f, 0.25f) : Vector3(1.1f, 1.15f, 0.2f), 24, false);
             UpdateCasinoVisuals(); return;

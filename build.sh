@@ -250,6 +250,8 @@ if [ "$TESTS_ONLY" -eq 1 ]; then
     "$ROOT/build/test_skin_economy${EXE_EXT}"
     "$CXX" -O2 -std=c++17 -Wall -Wextra -Werror -UNDEBUG -I"$ROOT/src" "$ROOT/tests/test_skin_inventory.cpp" -o "$ROOT/build/test_skin_inventory${EXE_EXT}"
     "$ROOT/build/test_skin_inventory${EXE_EXT}"
+    "$CXX" -O2 -std=c++17 -Wall -Wextra -Werror -UNDEBUG -I"$ROOT/src" "$ROOT/tests/test_economy.cpp" -o "$ROOT/build/test_economy${EXE_EXT}"
+    "$ROOT/build/test_economy${EXE_EXT}"
     if [ "$OS_NAME" = "Linux" ]; then
         "$CXX" -O2 -std=c++17 -Wall -Wextra -Werror -UNDEBUG -I"$ROOT/tests/fake" \
             "$ROOT/tests/test_sdl_policy.cpp" -o "$ROOT/build/test_sdl_policy"

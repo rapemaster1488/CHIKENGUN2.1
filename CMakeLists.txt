@@ -88,6 +88,16 @@ else()
 endif()
 add_test(NAME BalanceTTK COMMAND test_balance_ttk)
 
+# 9. Экономика: награды, потолок за раунд, бонусы, помощь (виртуальные кредиты).
+add_executable(test_economy tests/test_economy.cpp)
+target_include_directories(test_economy PRIVATE src)
+if(MSVC)
+    target_compile_options(test_economy PRIVATE /O2 /W3 /EHsc /UNDEBUG)
+else()
+    target_compile_options(test_economy PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME Economy COMMAND test_economy)
+
 # 6. Раскладка 3D-колеса рулетки: 37 лунок, номера над своими карманами и
 #    шарик, который физически может упасть с дорожки внутрь.
 add_executable(test_roulette_wheel3d tests/test_roulette_wheel3d.cpp)
