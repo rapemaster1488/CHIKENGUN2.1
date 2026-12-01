@@ -128,6 +128,7 @@
 #include "SkinShopUI.h"
 #include "PerfTier.h"
 #include "Feel.h"
+#include "CombatCore.h"
 #include "BanyaUv.h"
 #include "MaterialTier.h"
 #include "ArcadeGames.h"
@@ -468,18 +469,30 @@ private:
     Vector<Lite::Collider> colliders_;
     int AddBoxCollider(const Vector3& c, const Vector3& half, int tag = Collision::STATIC, void* ptr = nullptr) {
         Lite::Collider col; col.center = c; col.half = half; col.sphere = false; col.tag = tag; col.ptr = ptr;
+        if (tag == Collision::STATIC) staticGridDirty_ = true;
         colliders_.Push(col);
         return (int)colliders_.Size() - 1;
     }
     int AddSphereCollider(const Vector3& c, float r, int tag = Collision::STATIC, void* ptr = nullptr) {
         Lite::Collider col; col.center = c; col.half = Vector3(r, r, r); col.sphere = true; col.tag = tag; col.ptr = ptr;
+        if (tag == Collision::STATIC) staticGridDirty_ = true;
         colliders_.Push(col);
         return (int)colliders_.Size() - 1;
     }
     int colliderGarbage_ = 0;   // сколько «удалённых» записей ждёт компакции
+    // Сетка статики (см. CombatCore.h): PushOut/IsPointFree больше не перебирают весь реестр.
+    // Пересобирается лениво, только когда меняется состав статических коллайдеров.
+    mutable Combat::StaticGrid staticGrid_;
+    mutable bool staticGridDirty_ = true;
+    void EnsureStaticGrid() const {
+        if (!staticGridDirty_) return;
+        staticGrid_.Rebuild(colliders_, Collision::STATIC, Collision::REMOVED, 6.0f);
+        staticGridDirty_ = false;
+    }
 
     void RemoveColliderLite(int idx) {
         if (idx >= 0 && idx < (int)colliders_.Size() && colliders_[(unsigned)idx].tag != Collision::REMOVED) {
+            if (colliders_[(unsigned)idx].tag == Collision::STATIC) staticGridDirty_ = true;
             colliders_[(unsigned)idx].tag = Collision::REMOVED;
             ++colliderGarbage_;
         }
@@ -508,6 +521,7 @@ private:
         for (unsigned i = 0; i < (unsigned)barrels_.Size(); ++i) fix(barrels_[i].colliderIdx_);
         colliders_ = compacted;
         colliderGarbage_ = 0;
+        staticGridDirty_ = true;   // индексы сменились — сетка должна пересобраться
     }
     void MoveColliderLite(int idx, const Vector3& center) {
         if (idx >= 0 && idx < (int)colliders_.Size() && colliders_[(unsigned)idx].tag != Collision::REMOVED)
@@ -566,34 +580,16 @@ private:
     }
     // Свободна ли точка для спавна (пересечение с AABB/сферами статики)
     bool IsPointFree(const Vector3& p, float radius) const {
-        for (unsigned i = 0; i < (unsigned)colliders_.Size(); ++i) {
-            const Lite::Collider& c = colliders_[i];
-            if (c.tag != Collision::STATIC) continue; // только статика: стены, колонны, ящики, платформы
-            float dx = p.x_ - c.center.x_, dy = p.y_ - c.center.y_, dz = p.z_ - c.center.z_;
-            if (c.sphere) {
-                float r = c.half.x_ + radius;
-                if (dx * dx + dy * dy + dz * dz < r * r) return false;
-            } else if (fabsf(dx) < c.half.x_ + radius &&
-                       fabsf(dy) < c.half.y_ + radius &&
-                       fabsf(dz) < c.half.z_ + radius) {
-                return false;
-            }
-        }
-        return true;
+        EnsureStaticGrid();
+        return Combat::IsPointFreeT(staticGrid_, colliders_, p, radius, Collision::STATIC, Collision::REMOVED);
     }
 
     // Выталкивание из статики по горизонтали (4 коротких луча).
     // Раньше роботы двигались «напрямую» и проходили сквозь стены, ящики и платформу.
     Vector3 PushOutOfObstacles(const Vector3& pos, float radius, float probeHeight) {
-        Vector3 test(pos.x_, pos.y_ + probeHeight, pos.z_);
-        const Vector3 dirs[4] = { Vector3(1, 0, 0), Vector3(-1, 0, 0), Vector3(0, 0, 1), Vector3(0, 0, -1) };
-        Vector3 push = Vector3::ZERO;
-        for (int i = 0; i < 4; ++i) {
-            float dist = 0.0f; Vector3 hitPoint;
-            if (RaycastLite(test, dirs[i], radius + 0.1f, Collision::STATIC_MASK, dist, hitPoint) && dist < radius + 0.1f)
-                push -= dirs[i] * ((radius + 0.1f) - dist);
-        }
-        return pos + push;
+        EnsureStaticGrid();
+        return Combat::PushOutOfStaticsT(staticGrid_, colliders_, pos, radius, probeHeight,
+                                         Collision::STATIC, Collision::REMOVED);
     }
 
     SharedPtr<DebugRenderer> debugRenderer_;
@@ -808,6 +804,9 @@ private:
         float cluckTimer_ = 5.0f;        // случайное кудахтанье в простое
         float lungeTimer_ = 0.0f;        // выпад клювом вперёд при ударе
         bool  enraged_ = false;          // фаза ярости Мега-Индюка (<50% HP)
+        // === Реакция на попадание (CombatCore.h) ===
+        float stagger_ = 0.0f;           // оглушение: не атакует и стоит на месте
+        Vector3 knock_ = Vector3::ZERO;  // откид по XZ, м/с, гаснет экспонентой
     };
     Vector<EnemyData> enemies_;
     struct EnemyCorpse {
@@ -8041,7 +8040,8 @@ private:
                         }
                         if (killed) PushKillFeed("[CRIT] КРИТИЧЕСКИЙ ХЭДШОТ!");
                     }
-                    DamageEnemy(e, finalDmg, headshot);
+                    const Vector3 fromShooter = cameraNode_ ? cameraNode_->GetPosition() : hitPosition;
+                    DamageEnemy(e, finalDmg, headshot, hitNode->GetPosition() - fromShooter);
                     if (currentWeapon_ == W_CRYO && e.alive_) {
                         // Попадание крио-лучом режет скорость, но не стакается
                         // бесконечно: свежий импульс только продлевает эффект.
@@ -9153,7 +9153,7 @@ private:
             if (dist <= radius) {
                 float d = damage * (1.0f - dist / radius);
                 SpawnFloatingDamage(e.node_->GetPosition() + Vector3(0, 1.2f, 0), (int)d, false);
-                DamageEnemy(e, d);
+                DamageEnemy(e, d, false, e.node_->GetPosition() - center);
             }
         }
         // Гранатомёт подрывает и взрывные бочки в радиусе!
@@ -10996,6 +10996,10 @@ private:
             Vector3 move = Vector3::ZERO;
             e.attackTimer_ -= dt;
             e.strafePhase_ += dt * 2.2f;
+            // Оглушение: враг не атакует, очередь стрелка обрывается.
+            e.stagger_ = Max(0.0f, e.stagger_ - dt);
+            const bool staggered = e.stagger_ > 0.0f;
+            if (staggered) e.burstShots_ = 0.0f;
             if (e.cryoSlowTimer_ > 0.0f) e.cryoSlowTimer_ = Max(0.0f, e.cryoSlowTimer_ - dt);
             const float mutSpd = Cyber::GetMutatorInfo(activeMutator_).speedMul;
             const float cryoMul = e.cryoSlowTimer_ > 0.0f ? e.cryoSlowMul_ : 1.0f;
@@ -11017,7 +11021,7 @@ private:
                         e.recoilKick_ = 0.18f;
                         SpawnEnemyProjectile(p + Vector3(0, 1.1f, 0) + toDir * 0.6f, camPos, 8.0f);
                     }
-                } else if (los && e.attackTimer_ <= 0.0f && dist < 22.0f) {
+                } else if (los && e.attackTimer_ <= 0.0f && dist < 22.0f && !staggered) {
                     e.attackTimer_ = 2.2f + (float)(rand() % 80) / 100.0f;
                     e.burstShots_ = 3.0f;
                     e.burstTimer_ = 0.0f;
@@ -11028,7 +11032,7 @@ private:
                 // Быстро рвётся в упор, петляет; контактный удар 20 урона, кулдаун 1.5 сек
                 Vector3 strafe(-toDir.z_, 0, toDir.x_);
                 move = (toDir + strafe * 0.35f * sinf(e.strafePhase_)) * effSpd;
-                if (dist < 1.6f && e.attackTimer_ <= 0.0f) {
+                if (dist < 1.6f && e.attackTimer_ <= 0.0f && !staggered) {
                     e.attackTimer_ = 1.5f;
                     e.recoilKick_ = 0.25f;
                     DamagePlayer(20.0f);
@@ -11048,13 +11052,13 @@ private:
                     PushKillFeed("[!] БОСС В ЯРОСТИ: СКОРОСТЬ И ТРОЙНОЙ ЗАЛП!");
                 }
                 move = toDir * effSpd;
-                if (dist < 2.2f && e.attackTimer_ <= 0.0f) {
+                if (dist < 2.2f && e.attackTimer_ <= 0.0f && !staggered) {
                     e.attackTimer_ = e.enraged_ ? 0.9f : 1.2f;
                     e.recoilKick_ = 0.3f;
                     DamagePlayer(e.enraged_ ? 36.0f : 30.0f);
                     AddCameraShake(0.3f);
                     CreateHitSpark((p + camPos) * 0.5f);
-                } else if (e.attackTimer_ <= 0.0f && dist > 5.5f && (rand() % 100) < (e.enraged_ ? 55 : 30)) {
+                } else if (e.attackTimer_ <= 0.0f && dist > 5.5f && !staggered && (rand() % 100) < (e.enraged_ ? 55 : 30)) {
                     e.attackTimer_ = e.enraged_ ? 1.65f : 2.5f;
                     Vector3 side(-toDir.z_, 0.0f, toDir.x_);
                     SpawnEnemyProjectile(p + Vector3(0, 1.6f, 0) + toDir, camPos, 12.0f);
@@ -11075,7 +11079,7 @@ private:
                     e.burstTimer_ = beepPeriod;
                     if (kamikazeBeepSound_) PlaySfx3D(p, kamikazeBeepSound_, 0.55f);
                 }
-                if (dist < 1.85f) {
+                if (dist < 1.85f && !staggered) {
                     e.alive_ = false;
                     Vector3 boomPos = p + Vector3(0, 0.7f, 0);
                     n->Remove();
@@ -11095,7 +11099,7 @@ private:
                 if (dist > 15.0f)      move = toDir * effSpd;
                 else if (dist < 8.5f)  move = -toDir * effSpd * 0.8f;
                 else                   move = strafe * effSpd * 0.9f * cosf(e.strafePhase_ * 0.7f);
-                if (e.attackTimer_ <= 0.0f && dist < 26.0f) {
+                if (e.attackTimer_ <= 0.0f && dist < 26.0f && !staggered) {
                     e.attackTimer_ = 1.95f + (float)(rand() % 70) / 100.0f;
                     e.recoilKick_ = 0.16f;
                     SpawnEnemyProjectile(p + Vector3(0, 0.9f, 0) + toDir * 0.5f, camPos, 10.0f);
@@ -11121,7 +11125,7 @@ private:
                     float weave = (dist > 2.4f) ? 0.36f * sinf(e.strafePhase_ * 0.9f) : 0.0f;
                     move = (toDir + strafe * weave) * effSpd;
                 }
-                if (dist < 1.45f && e.attackTimer_ <= 0.0f) {
+                if (dist < 1.45f && e.attackTimer_ <= 0.0f && !staggered) {
                     e.attackTimer_ = 1.0f;
                     e.recoilKick_ = 0.2f;
                     e.lungeTimer_ = 0.26f;
@@ -11130,6 +11134,19 @@ private:
                 }
                 break;
             }
+            }
+
+            // Оглушённый стоит на месте; откид (м/с) добавляется поверх и гаснет экспонентой.
+            if (staggered) move = Vector3::ZERO;
+            {
+                const float kl = e.knock_.Length();
+                if (kl > 1e-4f) {
+                    move += e.knock_;
+                    const float nl = Combat::DecayKnock(kl, dt);
+                    e.knock_ *= (nl / kl);
+                } else {
+                    e.knock_ = Vector3::ZERO;
+                }
             }
 
             // Расталкивание роботов, чтобы они не слипались в одну точку
@@ -11219,9 +11236,43 @@ private:
         }
     }
 
-    void DamageEnemy(EnemyData& e, float damage, bool isHeadshot = false) {
+    // Вес врага для реакции на попадание (CombatCore.h).
+    static int EnemyWeight(EnemyType t) {
+        switch (t) {
+        case E_BOSS:    return Combat::WEIGHT_HEAVY;
+        case E_MELEE:
+        case E_CHARGER: return Combat::WEIGHT_MEDIUM;
+        default:        return Combat::WEIGHT_LIGHT;
+        }
+    }
+    // Множитель откида по текущему стволу: тяжёлое сбивает, дробь и миниган — нет.
+    float WeaponKnockMul() const {
+        switch (currentWeapon_) {
+        case W_SNIPER:
+        case W_LAUNCHER: return 1.5f;
+        case W_RAILGUN:  return 1.2f;
+        case W_SHOTGUN:  return 0.8f;   // 8 дробин: каждая толкает, суммарно хватает
+        case W_MINIGUN:  return 0.6f;
+        default:         return 1.0f;
+        }
+    }
+
+    // hitDir — направление от источника удара к цели (откид идёт по нему).
+    void DamageEnemy(EnemyData& e, float damage, bool isHeadshot = false, const Vector3& hitDir = Vector3::ZERO) {
         if (!e.alive_) return;
         e.health_ -= damage;
+        if (e.health_ > 0.0f) {
+            // Оглушение и откид: живой враг на мгновение теряет темп и отлетает от стрелка.
+            const Combat::HitReaction hr = Combat::ComputeHitReaction(
+                damage, e.maxHealth_, isHeadshot, EnemyWeight(e.type_), WeaponKnockMul(), false);
+            e.stagger_ = Combat::ExtendStagger(e.stagger_, hr.stagger);
+            Vector3 flat(hitDir.x_, 0.0f, hitDir.z_);
+            if (flat.LengthSquared() > 1e-6f) {
+                e.knock_ += flat.Normalized() * hr.knock;
+                const float kl = e.knock_.Length();
+                if (kl > 4.5f) e.knock_ *= (4.5f / kl);
+            }
+        }
         Node* n = e.node_.Get();
         if (n) {
             CreateHitSpark(n->GetPosition() + Vector3(0, 0.5f, 0));
@@ -11290,7 +11341,8 @@ private:
                 for (unsigned oi = 0; oi < (unsigned)enemies_.Size(); ++oi) {
                     if (!enemies_[oi].alive_ || !enemies_[oi].node_) continue;
                     float dd = (enemies_[oi].node_->GetPosition() - deathPos).Length();
-                    if (dd < blastR) DamageEnemy(enemies_[oi], blastD * (1.0f - dd / blastR));
+                    if (dd < blastR) DamageEnemy(enemies_[oi], blastD * (1.0f - dd / blastR), false,
+                                                 enemies_[oi].node_->GetPosition() - deathPos);
                 }
             }
 
