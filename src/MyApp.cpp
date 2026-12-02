@@ -1109,6 +1109,7 @@ private:
     float casinoStableSec_ = 0.0f;     // сколько держится текущий режим
     float casinoSlowMs_ = 0.0f;        // замер кадра для телеметрии (не влияет на вид)
     int   banyaBatchSaved_ = 0;        // сколько draw call снял батч парной
+    SharedPtr<Material> contactShadowMat_;  // мягкая контактная тень под объектами
     float casinoPerfAccum_ = 0.0f;     // накопленное время замера
     int   casinoPerfFrames_ = 0;
     SharedPtr<Light> casinoSpotLight_; // spot на колесо (тени по ступени)
@@ -2225,6 +2226,106 @@ private:
         skyCube_ = cube;
     }
 
+
+
+    // ── Контактные тени (запечённые, бесплатные в кадре) ───────────────────
+    // ЗАЧЕМ. На арене объекты «висят» над полом: у ворот, опор и балкона нет
+    // тёмного стыка с землёй, потому что солнечная тень ложится далеко и
+    // размыто, а SSAO на низких пресетах выключен. Глаз читает это как
+    // наклеенные картинки.
+    //
+    // ЧТО ДЕЛАЕМ. Считаем мягкое пятно затемнения на CPU (HdKit), кладём его
+    // ПЛОСКОСТЬЮ на пол чуть выше уровня пола и рисуем одним unlit-мешем с
+    // альфой. Это не блюр и не пост-проход: геометрия, один draw call на всю
+    // арену, ноль проходов по экрану. В отличие от AO-карты через UV, пятно
+    // лежит там, где нужно, а не тайлится вместе с плиткой пола.
+    // Мягкое пятно контактной тени: кольца с затухающей вершинной альфой.
+    // Общий хелпер для арены, казино и парной — один и тот же вид тени во
+    // всех сценах, иначе зал и арена «светятся по-разному».
+    static void AddShadowBlob(Hd::Mesh& spot, float cx, float cz, float radius, float y) {
+        const int segs = 22;
+        const int rings = 5;
+        auto alphaAt = [](int ring) {
+            const float t = (float)ring / 5.0f;
+            return 0.62f * (1.0f - t) * (1.0f - t);   // ядро плотнее, край прозрачный
+        };
+        for (int ring = 0; ring < rings; ++ring) {
+            const float r0 = radius * (float)ring / (float)rings;
+            const float r1 = radius * (float)(ring + 1) / (float)rings;
+            const float a0 = alphaAt(ring);
+            const float a1 = alphaAt(ring + 1);
+            for (int i = 0; i < segs; ++i) {
+                const float t0 = (float)i / (float)segs * 2.0f * Hd::kPi;
+                const float t1 = (float)(i + 1) / (float)segs * 2.0f * Hd::kPi;
+                const float p0x = cx + std::cos(t0) * r0, p0z = cz + std::sin(t0) * r0;
+                const float p1x = cx + std::cos(t0) * r1, p1z = cz + std::sin(t0) * r1;
+                const float p2x = cx + std::cos(t1) * r1, p2z = cz + std::sin(t1) * r1;
+                const float p3x = cx + std::cos(t1) * r0, p3z = cz + std::sin(t1) * r0;
+                Hd::AddTriC(spot, p0x, y, p0z, p1x, y, p1z, p2x, y, p2z,
+                            1, 1, 1, a0, 1, 1, 1, a1, 1, 1, 1, a1, 0.0f, 1.0f, 0.0f);
+                Hd::AddTriC(spot, p0x, y, p0z, p2x, y, p2z, p3x, y, p3z,
+                            1, 1, 1, a0, 1, 1, 1, a1, 1, 1, 1, a0, 0.0f, 1.0f, 0.0f);
+            }
+        }
+    }
+
+    // Выгрузка пятен в сцену одним unlit-мешем с альфой.
+    void EmitShadowBlobs(Scene* sc, Hd::Mesh& spot, const char* name) {
+        if (!sc || spot.Empty()) return;
+        auto* cache = GetSubsystem<ResourceCache>();
+        if (!cache) return;
+        if (!contactShadowMat_) {
+            // VCol-вариант: альфа задаётся вершинным цветом, поэтому пятно
+            // затухает плавно внутри одного меша (без наложений и без блюра).
+            Technique* t = cache->GetResource<Technique>("Techniques/DiffVColUnlitAlpha.xml");
+            if (!t) t = cache->GetResource<Technique>("Techniques/DiffUnlitAlpha.xml");
+            if (!t) return;
+            SharedPtr<Material> m(new Material(context_));
+            m->SetTechnique(0, t);
+            // Тень чуть холодная, а не чисто чёрная: чёрное пятно на обсидиане
+            // читается как дырка в полу.
+            m->SetShaderParameter("MatDiffColor", Variant(Color(0.02f, 0.03f, 0.05f, 1.0f)));
+            tintedMatStore_.Push(m);
+            contactShadowMat_ = m;
+        }
+        Node* n = sc->CreateChild(name);
+        CustomGeometry* cg = n->CreateComponent<CustomGeometry>();
+        cg->BeginGeometry(0, TRIANGLE_LIST);
+        for (const Hd::Vertex& v : spot.verts) {
+            cg->DefineVertex(Vector3(v.x, v.y, v.z));
+            cg->DefineNormal(Vector3(v.nx, v.ny, v.nz));
+            cg->DefineTexCoord(Vector2(v.u, v.v));
+            cg->DefineTangent(Vector4(v.tx, v.ty, v.tz, v.tw));
+            cg->DefineColor(Color(v.cr, v.cg, v.cb, v.ca));
+        }
+        cg->Commit();
+        cg->SetMaterial(contactShadowMat_.Get());
+        cg->SetCastShadows(false);
+        if (sc == scene_) decoNodes_.Push(SharedPtr<Node>(n));
+    }
+
+    void BuildContactShadows() {
+        if (!scene_) return;
+        Hd::Mesh spot;
+        const float y = GameConstants::FLOOR_Y + 0.012f;   // чуть выше пола
+        const float half = GameConstants::ARENA_SIZE * GameConstants::TILE_SIZE * 0.5f;
+        // Ворота (две, z = ±40): пятна под стойками.
+        for (int sgn = -1; sgn <= 1; sgn += 2) {
+            const float gz = (float)sgn * 40.0f;
+            AddShadowBlob(spot, -5.2f, gz, 1.25f, y);
+            AddShadowBlob(spot,  5.2f, gz, 1.25f, y);
+        }
+        // Опоры мишеней по углам.
+        const float tOff = half * 0.6f;
+        AddShadowBlob(spot,  tOff,  tOff, 1.45f, y);
+        AddShadowBlob(spot, -tOff,  tOff, 1.45f, y);
+        AddShadowBlob(spot,  tOff, -tOff, 1.45f, y);
+        AddShadowBlob(spot, -tOff, -tOff, 1.45f, y);
+        // Постамент центральной мишени.
+        AddShadowBlob(spot, 0.0f, -15.0f, 1.05f, y);
+        EmitShadowBlobs(scene_, spot, "ContactShadows");
+    }
+
     void CreateMaterials() {
         auto* cache = GetSubsystem<ResourceCache>();
         if (!fallbackMat_) {
@@ -2512,6 +2613,7 @@ private:
         // Небо и декорации новой арены
         CreateSky();
         CreateArenaDecor();
+        BuildContactShadows();
         CreateExplosiveBarrels();
         CreateJumpPads();
         CreatePickups();
@@ -3049,7 +3151,6 @@ private:
         addVertex(Vector3( h, 0.0f, -h), uv,   0.0f);
         floorGeom->Commit();
         if (floorMaterialLight_) floorGeom->SetMaterial(floorMaterialLight_);
-        floorGeom->SetCastShadows(false);
 
         // Коллайдер полу не нужен: пол — аналитическая плоскость y = FLOOR_Y внутри RaycastLite.
     }
@@ -3262,26 +3363,74 @@ private:
             return n;
         };
 
+        // ── Батчинг статики арены ────────────────────────────────────────────
+        // Балкон — это 14 сегментов по 6 боксов: 84 отдельные ноды, у каждой
+        // своя матрица, свой draw call и своя проверка в октодереве. Пиксели
+        // здесь ни при чём: кадр держат именно мелкие вызовы, особенно на
+        // встроенной графике. Собираем их в несколько мешей по материалу —
+        // силуэт, размеры и текстуры те же (UV в метрах, HdKit).
+        struct StaticBatch {
+            Material* mat = nullptr;
+            Hd::Mesh mesh;
+        };
+        Vector<StaticBatch> batches;
+        auto batchBox = [&](const Vector3& pos, const Vector3& size, Material* mat) {
+            if (!mat) mat = fallbackMat_;
+            for (i32 i = 0; i < batches.Size(); ++i) {
+                if (batches[i].mat == mat) {
+                    Hd::AddBox(batches[i].mesh, pos.x_, pos.y_, pos.z_,
+                               size.x_, size.y_, size.z_, 0.0f, 1.8f);
+                    return;
+                }
+            }
+            StaticBatch sb;
+            sb.mat = mat;
+            Hd::AddBox(sb.mesh, pos.x_, pos.y_, pos.z_, size.x_, size.y_, size.z_, 0.0f, 1.8f);
+            batches.Push(sb);
+        };
+        auto flushBatches = [&](const char* name) {
+            for (i32 i = 0; i < batches.Size(); ++i) {
+                if (batches[i].mesh.Empty()) continue;
+                Node* n = scene_->CreateChild(name);
+                CustomGeometry* cg = n->CreateComponent<CustomGeometry>();
+                cg->BeginGeometry(0, TRIANGLE_LIST);
+                for (const Hd::Vertex& v : batches[i].mesh.verts) {
+                    cg->DefineVertex(Vector3(v.x, v.y, v.z));
+                    cg->DefineNormal(Vector3(v.nx, v.ny, v.nz));
+                    cg->DefineTexCoord(Vector2(v.u, v.v));
+                    cg->DefineTangent(Vector4(v.tx, v.ty, v.tz, v.tw));
+                    cg->DefineColor(Color::WHITE);
+                }
+                cg->Commit();
+                cg->SetMaterial(batches[i].mat);
+                cg->SetCastShadows(false);
+                decoNodes_.Push(SharedPtr<Node>(n));
+            }
+            batches.Clear();
+        };
+
         const float half = GameConstants::ARENA_SIZE * GameConstants::TILE_SIZE / 2.0f;
 
         // --- Технический балкон вдоль северной стены (высота 4.5 м) ---
         // Балкон теперь действительно проходит по дальней стене 256-метровой карты.
-        Node* catwalk = scene_->CreateChild("Catwalk");
-        catwalk->SetPosition(Vector3(0, 0, -half + 6.0f));
+        // Координаты сразу мировые: узел балкона больше не нужен — его роль
+        // играет общий меш. Z = -half + 6 для всех сегментов.
+        const float catZ = -half + 6.0f;
         const int catSegments = 14;
         const float catStep = (half * 2.0f - 14.0f) / (float)(catSegments - 1);
         for (int i = 0; i < catSegments; ++i) {
             float x = -half + 7.0f + (float)i * catStep;
-            box(catwalk, Vector3(x, 4.5f, 0), Vector3(catStep + 0.4f, 0.3f, 6.0f), hdPanel_ ? hdPanel_ : metalMaterial_);
+            batchBox(Vector3(x, 4.5f, catZ), Vector3(catStep + 0.4f, 0.3f, 6.0f), hdPanel_ ? hdPanel_ : metalMaterial_);
             // перила
-            box(catwalk, Vector3(x, 5.5f, 2.9f), Vector3(catStep + 0.4f, 0.1f, 0.1f), metalMaterial_);
-            box(catwalk, Vector3(x, 5.5f, -2.9f), Vector3(catStep + 0.4f, 0.1f, 0.1f), metalMaterial_);
+            batchBox(Vector3(x, 5.5f, catZ + 2.9f), Vector3(catStep + 0.4f, 0.1f, 0.1f), metalMaterial_);
+            batchBox(Vector3(x, 5.5f, catZ - 2.9f), Vector3(catStep + 0.4f, 0.1f, 0.1f), metalMaterial_);
             // стойки перил
             for (int p = -1; p <= 1; ++p)
-                box(catwalk, Vector3(x + (float)p * (catStep * 0.42f), 5.0f, 2.9f), Vector3(0.1f, 1.0f, 0.1f), metalMaterial_);
+                batchBox(Vector3(x + (float)p * (catStep * 0.42f), 5.0f, catZ + 2.9f),
+                         Vector3(0.1f, 1.0f, 0.1f), metalMaterial_);
             // подсветка под балконом
-            box(catwalk, Vector3(x, 4.3f, 2.9f), Vector3(catStep - 2.0f, 0.05f, 0.12f),
-                (i % 2) ? neonCyan.Get() : neonPink.Get());
+            batchBox(Vector3(x, 4.3f, catZ + 2.9f), Vector3(catStep - 2.0f, 0.05f, 0.12f),
+                     (i % 2) ? neonCyan.Get() : neonPink.Get());
         }
 
         // --- Трубы по стенам: три уровня, два цвета + жёлтые вентили 2.5 ---
@@ -3310,16 +3459,15 @@ private:
         for (int s = -1; s <= 1; s += 2) {
             float gz = (float)s * 40.0f;
             Material* archCol = (s < 0) ? neonCyan.Get() : neonPink.Get();
-            Node* pL = box(nullptr, Vector3(-5.2f, 3.0f, gz), Vector3(0.95f, 6.0f, 0.95f), hdPanel_ ? hdPanel_ : metalMaterial_);
-            Node* pR = box(nullptr, Vector3( 5.2f, 3.0f, gz), Vector3(0.95f, 6.0f, 0.95f), hdPanel_ ? hdPanel_ : metalMaterial_);
-            (void)pL; (void)pR;
+            batchBox(Vector3(-5.2f, 3.0f, gz), Vector3(0.95f, 6.0f, 0.95f), hdPanel_ ? hdPanel_ : metalMaterial_);
+            batchBox(Vector3( 5.2f, 3.0f, gz), Vector3(0.95f, 6.0f, 0.95f), hdPanel_ ? hdPanel_ : metalMaterial_);
             AddBoxCollider(Vector3(-5.2f, 3.0f, gz), Vector3(0.5f, 3.0f, 0.5f));
             AddBoxCollider(Vector3( 5.2f, 3.0f, gz), Vector3(0.5f, 3.0f, 0.5f));
-            box(nullptr, Vector3(0.0f, 6.2f, gz), Vector3(11.6f, 0.72f, 1.05f), hdPanel_ ? hdPanel_ : metalMaterial_);
-            box(nullptr, Vector3(0.0f, 5.75f, gz), Vector3(10.6f, 0.16f, 1.18f), archCol);
+            batchBox(Vector3(0.0f, 6.2f, gz), Vector3(11.6f, 0.72f, 1.05f), hdPanel_ ? hdPanel_ : metalMaterial_);
+            batchBox(Vector3(0.0f, 5.75f, gz), Vector3(10.6f, 0.16f, 1.18f), archCol);
             // Антенные маяки сверху
-            box(nullptr, Vector3(-5.2f, 6.9f, gz), Vector3(0.24f, 1.1f, 0.24f), neonGold.Get());
-            box(nullptr, Vector3( 5.2f, 6.9f, gz), Vector3(0.24f, 1.1f, 0.24f), neonGold.Get());
+            batchBox(Vector3(-5.2f, 6.9f, gz), Vector3(0.24f, 1.1f, 0.24f), neonGold.Get());
+            batchBox(Vector3( 5.2f, 6.9f, gz), Vector3(0.24f, 1.1f, 0.24f), neonGold.Get());
         }
 
         // --- Голограмма над центром: ядро + 3 вращающихся кольца ---
@@ -3367,14 +3515,17 @@ private:
         const Vector3 towers[4] = { Vector3(tOff, 0, tOff), Vector3(-tOff, 0, tOff),
                                     Vector3(tOff, 0, -tOff), Vector3(-tOff, 0, -tOff) };
         for (int i = 0; i < 4; ++i) {
-            box(nullptr, towers[i] + Vector3(0, 1.5f, 0), Vector3(1.4f, 3.0f, 1.4f),
-                hdPanel_ ? hdPanel_ : metalMaterial_);
-            box(nullptr, towers[i] + Vector3(0, 3.05f, 0), Vector3(1.8f, 0.12f, 1.8f), metalMaterial_);
+            batchBox(towers[i] + Vector3(0, 1.5f, 0), Vector3(1.4f, 3.0f, 1.4f),
+                     hdPanel_ ? hdPanel_ : metalMaterial_);
+            batchBox(towers[i] + Vector3(0, 3.05f, 0), Vector3(1.8f, 0.12f, 1.8f), metalMaterial_);
             AddBoxCollider(towers[i] + Vector3(0, 1.5f, 0), Vector3(0.7f, 1.5f, 0.7f));
         }
         // Постамент под центральную мишень
         box(nullptr, Vector3(0, 1.5f, -15.0f), Vector3(0.9f, 3.0f, 0.9f), metalMaterial_);
         AddBoxCollider(Vector3(0, 1.5f, -15.0f), Vector3(0.45f, 1.5f, 0.45f));
+
+        // Выгрузка арены: вместо ~110 статических нод — несколько мешей.
+        flushBatches("ArenaStaticBatch");
 
         // --- Площадки спавна: светящиеся диски по диагоналям ---
         for (int i = 0; i < 4; ++i) {
@@ -13002,6 +13153,26 @@ private:
             emitMesh(mGold,  goldMat,   "BeautyGold", false);
             emitMesh(mGlow,  neonGoldMat.Get(), "BeautySconceGlow", false);
         }
+        // ===== КОНТАКТНЫЕ ТЕНИ ЗАЛА (не двигая композицию) =====
+        // Стол, колонны и подиум «висели» над полом: солнечная тень ложится
+        // далеко, а SSAO в казино не включается (он был бы лишним проходом
+        // по экрану). Пятно под объектом — это геометрия, а не пост-эффект:
+        // ноль проходов и ноль влияния на включённость пост-обработки.
+        {
+            Hd::Mesh spot;
+            const float sy2 = 0.026f;   // выше ковра (0.014) и бордюра (0.021)
+            // Под столом: пятно по его габариту 7.4 x 3.4.
+            AddShadowBlob(spot, 0.0f, 0.0f, 4.05f, sy2);
+            // Под колоннами (8 штук по периметру).
+            for (int ci = 0; ci < 4; ++ci) {
+                const float cz2 = -2.0f + (float)ci * 2.25f;
+                for (int side = -1; side <= 1; side += 2) {
+                    AddShadowBlob(spot, (float)side * 5.65f, cz2, 0.62f, sy2);
+                }
+            }
+            EmitShadowBlobs(casinoScene_.Get(), spot, "CasinoContactShadows");
+        }
+
         // Задняя неоновая VIP-арка и 5-лучевая корона «РОЯЛЬ» на задней стене
         addObj(nullptr, "BackNeonArchTop", Vector3(0.0f, 3.65f, 4.98f), Vector3(6.8f, 0.08f, 0.08f), boxModel_, casinoNeonSignMat_.Get(), Quaternion::IDENTITY, false);
         addObj(nullptr, "BackNeonArchL",   Vector3(-3.4f,2.05f, 4.98f), Vector3(0.08f, 3.25f,0.08f), boxModel_, neonCyanMat.Get(), Quaternion::IDENTITY, false);
@@ -15726,6 +15897,16 @@ private:
             };
             const Banya::BanyaMergePlan plan = Banya::PlanBanyaMerge(stats, 10);
             banyaBatchSaved_ = plan.before - plan.groups;
+        }
+
+        // Контактные тени парной: под печью, под полком и под бочкой. Пол в
+        // парной — доски на y=-0.05, пятно кладём на 0.0.
+        {
+            Hd::Mesh spot;
+            AddShadowBlob(spot, -1.82f, 0.72f, 1.15f, 0.0f);   // печь
+            AddShadowBlob(spot,  1.80f, 1.32f, 1.55f, 0.0f);   // полок
+            AddShadowBlob(spot, -0.35f, 0.20f, 0.45f, 0.0f);   // шайка
+            EmitShadowBlobs(banyaScene_.Get(), spot, "BanyaContactShadows");
         }
 
         // Дубовая шайка на нижнем полке + два медных обруча + вода + подвижный медный ковш
