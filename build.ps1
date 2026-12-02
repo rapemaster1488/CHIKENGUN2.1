@@ -16,7 +16,8 @@ $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $Root
 
-$TexSize = if ($Ultra4K) { 4096 } else { 1024 }
+# 2048 по умолчанию: 1024 «4K»-набор мылил сукно и латунь в двух метрах.
+$TexSize = if ($Ultra4K) { 4096 } else { 2048 }
 $BuildDir = Join-Path $Root "build-win"
 
 function Require-Command([string]$Name, [string]$Hint) {

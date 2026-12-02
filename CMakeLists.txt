@@ -116,6 +116,28 @@ else()
     target_compile_options(test_casino_batch PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
 endif()
 add_test(NAME CasinoBatch COMMAND test_casino_batch)
+
+# HdKit — конструктор геометрии с UV в метрах. Страж обмотки граней
+# (backface culling съедает вывернутые) и того, что текстура не зависит
+# от размера объекта.
+add_executable(test_hd_kit tests/test_hd_kit.cpp)
+target_include_directories(test_hd_kit PRIVATE src)
+if(MSVC)
+    target_compile_options(test_hd_kit PRIVATE /O2 /W3 /EHsc /UNDEBUG)
+else()
+    target_compile_options(test_hd_kit PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME HdKit COMMAND test_hd_kit)
+
+# Батчинг парной: слияние ~30 досок в 3 меша без потери геометрии.
+add_executable(test_banya_batch tests/test_banya_batch.cpp)
+target_include_directories(test_banya_batch PRIVATE src)
+if(MSVC)
+    target_compile_options(test_banya_batch PRIVATE /O2 /W3 /EHsc /UNDEBUG)
+else()
+    target_compile_options(test_banya_batch PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME BanyaBatch COMMAND test_banya_batch)
 set_tests_properties(CorePhysicsAndAssets PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "CHIKENGUN_DATA_DIR=${CMAKE_CURRENT_SOURCE_DIR}/Data"
@@ -155,7 +177,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
 endif()
 
 # 3. Цель генерации PBR текстур (1024 быстро по умолчанию, 4096 для 4K ULTRA)
-set(TEX_SIZE "1024" CACHE STRING "Разрешение процедурных PBR текстур (1024..4096)")
+set(TEX_SIZE "2048" CACHE STRING "Разрешение процедурных PBR текстур (1024..4096); 2048 — дефолт, 4096 — режим --4k")
 add_custom_target(textures_4k
     COMMAND gen_textures_4k "${CMAKE_BINARY_DIR}/Data/Textures" "${TEX_SIZE}"
     DEPENDS gen_textures_4k

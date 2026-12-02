@@ -733,4 +733,75 @@ private:
     }
 };
 
+
+// ── Слияние статики парной в батчи ─────────────────────────────────────────
+// ЗАЧЕМ. Парная собирается из ~50 отдельных нод: каждая ламель полка, каждая
+// половица, каждая балка — свой StaticModel со своим CustomGeometry, то есть
+// свой draw call и своя проверка в октодереве. Геометрия при этом меряется
+// сантиметрами, так что вызовы мелкие, и на встроенной графике (Intel/UHD)
+// именно они, а не пиксели, держат кадр.
+//
+// ЧТО ДЕЛАЕМ. Доски с ОДНИМ материалом и одним признаком тени сливаются в
+// общий меш: 11 ламелей полка + 9 ламелей нижней ступени + 4 несущих бруса +
+// лобовая доска = одна нода вместо 25. Вид не меняется ни на пиксель: те же
+// вершины, та же текстура, тот же UV — просто в одном буфере.
+//
+// ЧЕГО НЕ ДЕЛАЕМ. Не трогаем то, что анимируется или лежит в отдельной ноде
+// намеренно: дверь, ковш, веник, Кочет, пламя, камни (у каждого свой тинт от
+// температуры), бочка с клёпками (свой меш с зазорами).
+//
+// МОДУЛЬ ЧИСТЫЙ (без Urho3D) — поэтому «ничего не потерялось и не съехало»
+// проверяет тест, а не глаза в игре.
+struct BanyaMergeItem {
+    const char* name;     // для отладки и теста
+    int material;         // условный id материала
+    bool castsShadow;
+    bool dynamic;         // true — не сливать
+};
+
+struct BanyaMergePlan {
+    int groups;           // сколько мешей останется
+    int merged;           // сколько объектов уйдёт в общие меши
+    int kept;             // сколько останется отдельными нодами
+    int before;           // сколько было вызовов
+};
+
+inline BanyaMergePlan PlanBanyaMerge(const BanyaMergeItem* items, int n) {
+    BanyaMergePlan p;
+    p.groups = 0;
+    p.merged = 0;
+    p.kept = 0;
+    p.before = n;
+    // Группа = (материал, тени). Динамика — всегда отдельно.
+    int seenMat[32];
+    int seenShadow[32];
+    int seenCount = 0;
+    for (int i = 0; i < n; ++i) {
+        if (items[i].dynamic) { ++p.kept; continue; }
+        int found = -1;
+        for (int k = 0; k < seenCount; ++k) {
+            if (seenMat[k] == items[i].material && seenShadow[k] == (items[i].castsShadow ? 1 : 0)) {
+                found = k;
+                break;
+            }
+        }
+        if (found < 0) {
+            if (seenCount >= 32) { ++p.kept; continue; }
+            seenMat[seenCount] = items[i].material;
+            seenShadow[seenCount] = items[i].castsShadow ? 1 : 0;
+            ++seenCount;
+            ++p.groups;
+        }
+        ++p.merged;
+    }
+    p.groups += p.kept;   // динамика тоже считается отдельным вызовом
+    return p;
+}
+
+// Экономия вызовов в процентах — для телеметрии F3 и для теста.
+inline int BanyaMergeSavedPercent(const BanyaMergePlan& p) {
+    if (p.before <= 0) return 0;
+    return (p.before - p.groups) * 100 / p.before;
+}
+
 } // namespace Banya

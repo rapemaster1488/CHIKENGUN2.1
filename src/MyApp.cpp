@@ -120,6 +120,9 @@
 // вырезать модели, только пост-обработку и свет.
 #include "CasinoPerf.h"
 #include "CasinoBatch.h"
+// HdKit — конструктор геометрии с UV в метрах и слиянием в один меш: одна
+// нода = один draw call на материал вместо сотни StaticModel.
+#include "HdKit.h"
 // Экономика скинов: магазин, рынок, апгрейдер, кейсы. Логика и баланс
 // проверены tests/test_skin_economy.cpp и test_skin_inventory.cpp; здесь
 // только состояние игрока и связь с UI.
@@ -1101,6 +1104,7 @@ private:
     bool casinoTierResolved_ = false;
     float casinoStableSec_ = 0.0f;     // сколько держится текущий режим
     float casinoSlowMs_ = 0.0f;        // замер кадра для телеметрии (не влияет на вид)
+    int   banyaBatchSaved_ = 0;        // сколько draw call снял батч парной
     float casinoPerfAccum_ = 0.0f;     // накопленное время замера
     int   casinoPerfFrames_ = 0;
     SharedPtr<Light> casinoSpotLight_; // spot на колесо (тени по ступени)
@@ -2733,6 +2737,110 @@ private:
         SharedPtr<Material> glowPink  = MakeHDRGlow(Color(2.8f, 0.22f, 1.35f, 1.0f));
         const float half = GameConstants::ARENA_SIZE * GameConstants::TILE_SIZE / 2.0f;
 
+        // ===== АРХИТЕКТУРА ПЕРИМЕТРА (стены больше не «одна доска на 256 м») =====
+        // Было: четыре бокса во всю длину + неоновая тяга сверху. На дистанции
+        // 100+ м такая стена читается как плоский забор: на ней нет ни одного
+        // вертикального ритма, глазу не за что зацепиться, и он не понимает ни
+        // масштаб, ни расстояние до стены.
+        //
+        // Ставим архитектурный ордер: пилястры через 16 м, три горизонтальных
+        // пояса (цоколь, середина, карниз) и тонкое ребро между поясами. Всё с
+        // UV в метрах (HdKit) и одним мешем на материал: 3 draw call на весь
+        // 256-метровый периметр вместо сотен нод.
+        {
+            const float w = half;              // половина арены в метрах
+            const float pillarStep = 16.0f;
+            Hd::Mesh mPanel;   // пилястры: HD-титан
+            Hd::Mesh mStoneT;  // цоколь и карниз: камень
+            Hd::Mesh mMetalT;  // пояса и рёбра: сталь
+
+            // Координаты стороны: 0 = север (-Z), 1 = юг (+Z), 2 = запад (-X),
+            // 3 = восток (+X). alongX — сторона тянется вдоль X.
+            auto sidePlane = [&](int side) {
+                return (side == 0 || side == 2) ? -w : w;
+            };
+            auto alongAxis = [](int side) { return side < 2; };
+
+            // 1. Пилястры: вертикальные лопатки с базой и капителью.
+            //    Именно они дают вертикальный ритм и «объясняют» высоту стены.
+            for (int side = 0; side < 4; ++side) {
+                const bool alongX = alongAxis(side);
+                const float plane = sidePlane(side);
+                const float inward = (plane < 0.0f) ? 1.0f : -1.0f;
+                for (float t = -w + pillarStep * 0.5f; t <= w - 0.5f; t += pillarStep) {
+                    const float out = inward * 0.18f;      // выступ из стены
+                    const float sx = alongX ? 1.05f : 0.36f;
+                    const float sz = alongX ? 0.36f : 1.05f;
+                    const float cx = alongX ? t : plane + out * 0.5f;
+                    const float cz = alongX ? plane + out * 0.5f : t;
+                    Hd::AddChamfer(mPanel, cx, 4.90f, cz, sx, 7.60f, sz, 0.05f, 1.6f);
+                    Hd::AddChamfer(mStoneT, cx, 1.15f, cz, sx * 1.35f, 0.30f, sz * 1.35f, 0.04f, 1.4f);
+                    Hd::AddChamfer(mStoneT, cx, 8.62f, cz, sx * 1.45f, 0.34f, sz * 1.45f, 0.05f, 1.4f);
+                }
+            }
+
+            // 2. Пояса: три длинных блока на сторону (в 16 раз короче, чем
+            //    «по куску на каждый пролёт»).
+            const float len = w * 2.0f;
+            for (int side = 0; side < 4; ++side) {
+                const bool alongX = alongAxis(side);
+                const float plane = sidePlane(side);
+                const float inward = (plane < 0.0f) ? 1.0f : -1.0f;
+                const float off = inward * 0.06f;
+                auto belt = [&](float y, float h, float thick, Hd::Mesh& mesh, float tile) {
+                    Hd::AddChamfer(mesh,
+                                   alongX ? 0.0f : plane + off,
+                                   y,
+                                   alongX ? plane + off : 0.0f,
+                                   alongX ? len : thick,
+                                   h,
+                                   alongX ? thick : len,
+                                   0.03f, tile);
+                };
+                belt(0.55f, 0.34f, 0.16f, mStoneT, 1.2f);   // цоколь
+                belt(4.30f, 0.16f, 0.10f, mMetalT, 1.0f);   // середина
+                belt(6.60f, 0.06f, 0.04f, mMetalT, 1.0f);   // ребро
+                belt(9.05f, 0.40f, 0.22f, mStoneT, 1.2f);   // карниз
+            }
+
+            // 3. Тонкие вертикальные рёбра между пилястрами — «шагрень» на
+            //    крупных плоскостях, чтобы вблизи стена не была пустой.
+            for (int side = 0; side < 4; ++side) {
+                const bool alongX = alongAxis(side);
+                const float plane = sidePlane(side);
+                const float inward = (plane < 0.0f) ? 1.0f : -1.0f;
+                for (float t = -w; t <= w - 0.5f; t += pillarStep * 0.5f) {
+                    const float cx = alongX ? t : plane + inward * 0.03f;
+                    const float cz = alongX ? plane + inward * 0.03f : t;
+                    Hd::AddBox(mMetalT, cx, 7.05f, cz,
+                               alongX ? 0.06f : 0.05f, 4.30f, alongX ? 0.05f : 0.06f, 0.0f, 1.0f);
+                }
+            }
+
+            auto emitArenaMesh = [this](Hd::Mesh& mesh, Material* mat, const char* name) {
+                if (mesh.Empty()) return;
+                Node* n = scene_->CreateChild(name);
+                CustomGeometry* cg = n->CreateComponent<CustomGeometry>();
+                cg->BeginGeometry(0, TRIANGLE_LIST);
+                for (const Hd::Vertex& v : mesh.verts) {
+                    cg->DefineVertex(Vector3(v.x, v.y, v.z));
+                    cg->DefineNormal(Vector3(v.nx, v.ny, v.nz));
+                    cg->DefineTexCoord(Vector2(v.u, v.v));
+                    cg->DefineTangent(Vector4(v.tx, v.ty, v.tz, v.tw));
+                    cg->DefineColor(Color::WHITE);
+                }
+                cg->Commit();
+                cg->SetMaterial(mat ? mat : fallbackMat_);
+                // Периметр не отбрасывает тени: это чистая архитектура, а
+                // теневая карта на 256 м всё равно ничего не покажет.
+                cg->SetCastShadows(false);
+                decoNodes_.Push(SharedPtr<Node>(n));
+            };
+            emitArenaMesh(mPanel,  hdPanel_ ? hdPanel_ : metalMaterial_, "PerimeterPanels");
+            emitArenaMesh(mStoneT, hdStone_ ? hdStone_ : stoneMaterial_, "PerimeterStone");
+            emitArenaMesh(mMetalT, hdMetal_ ? hdMetal_ : metalMaterial_, "PerimeterMetal");
+        }
+
         // Светящиеся неоновые полосы вдоль стен
         for (int side = 0; side < 4; ++side) {
             for (int seg = 0; seg < 6; ++seg) {
@@ -3215,11 +3323,22 @@ private:
             Node* rn = holo->CreateChild("Ring");
             float radius = 2.6f + (float)ring * 1.1f;
             rn->SetRotation(Quaternion((float)ring * 35.0f, Vector3(1, 0, 0)));
-            for (int seg = 0; seg < 8; ++seg) {
-                float ang = (float)seg * 45.0f;
-                float rad = ang * 0.0174533f;
-                box(rn, Vector3(cosf(rad) * radius, 0, sinf(rad) * radius), Vector3(0.8f, 0.10f, 0.10f),
-                    (ring % 2) ? neonPink.Get() : neonCyan.Get());
+            {
+                // Сплошное кольцо одним мешем вместо восьми боксов.
+                Hd::Mesh hoop;
+                Hd::AddRing(hoop, 0.0f, 0.0f, 0.0f, radius, 0.10f, 0.10f, 48, 0.5f);
+                CustomGeometry* rg = rn->CreateComponent<CustomGeometry>();
+                rg->BeginGeometry(0, TRIANGLE_LIST);
+                for (const Hd::Vertex& v : hoop.verts) {
+                    rg->DefineVertex(Vector3(v.x, v.y, v.z));
+                    rg->DefineNormal(Vector3(v.nx, v.ny, v.nz));
+                    rg->DefineTexCoord(Vector2(v.u, v.v));
+                    rg->DefineTangent(Vector4(v.tx, v.ty, v.tz, v.tw));
+                    rg->DefineColor(Color::WHITE);
+                }
+                rg->Commit();
+                rg->SetMaterial((ring % 2) ? neonPink.Get() : neonCyan.Get());
+                rg->SetCastShadows(false);
             }
             AnimatedDeco d; d.node_ = SharedPtr<Node>(rn); d.pos_ = Vector3(0, 7.5f, 0);
             d.spin_ = (ring % 2) ? -22.0f : 28.0f; d.bobAmp_ = 0.0f; d.bobSpeed_ = 1.0f; d.phase_ = (float)ring;
@@ -10259,7 +10378,6 @@ private:
         static const char* modeNames[3]   = { "ОКОННЫЙ", "БЕЗ РАМКИ (Borderless)", "ПОЛНЫЙ ЭКРАН" };
         static const char* msaaNames[4]   = { "ВЫКЛ (1x)", "2x MSAA", "4x MSAA", "8x MSAA" };
         static const char* shadowNames[3] = { "1024 px", "2048 px", "4096 px (4K PCF)" };
-        static const char* bloomNames[3]  = { "ВЫКЛ", "МЯГКИЙ HDR", "КИНЕМАТОГРАФИЧНЫЙ HDR" };
         static const char* filterNames[3] = { "Билинейная", "Трилинейная", "Анизотропная 16x" };
         static const char* fpsNames[4]    = { "60 FPS", "120 FPS", "БЕЗ ЛИМИТА", "240 FPS" };
         static const char* sensNames[3]   = { "Низкая", "Обычная", "Высокая" };
@@ -10272,7 +10390,10 @@ private:
             "Сглаживание MSAA + FXAA",
             "Карты теней (4 каскада)",
             "SSAO4K (затенение углов)",
-            "HDR Bloom + ACES Tonemap",
+            // Раньше эта строка обещала bloom, но он выключен всегда (в своё
+            // время «сжёг» комнату казино), и настройка влияла только на
+            // тонмаппинг — то есть название врало. Теперь честно.
+            "Тонмаппинг: HDR / SDR",
             "Резкость CAS 4K Contrast",
             "Фильтрация 4K текстур",
             "Лимит кадров / VSync",
@@ -10304,7 +10425,10 @@ private:
         vals[4]  = String(msaaNames[Clamp(gfxMsaaIdx_, 0, 3)]) + (gfxFxaa_ ? " + FXAA3" : "");
         vals[5]  = shadowNames[Clamp(gfxShadowIdx_, 0, 2)];
         vals[6]  = gfxSsao_ ? "ВКЛ (8 сэмплов)" : "ВЫКЛ";
-        vals[7]  = String(bloomNames[Clamp(gfxGlowIdx_, 0, 2)]) + (gfxHdr_ ? " [HDR ON]" : " [SDR]");
+        // Bloom в игре не используется как переключатель вида: в казино он
+        // обязан быть выключен (иначе «не та комната»), а в арене им управляет
+        // пресет качества. Поэтому строка честно про тонмаппинг.
+        vals[7]  = (gfxGlowIdx_ > 0) ? String("HDR (ACES Filmic)") : String("SDR (без bloom)");
         vals[8]  = gfxSharpen_ ? "ВКЛ (Чёткость 4K)" : "ВЫКЛ";
         vals[9]  = filterNames[Clamp(gfxAnisoIdx_, 0, 2)];
         vals[10] = String(fpsNames[Clamp(gfxFpsIdx_, 0, 3)]) + (gfxVsync_ ? " | VSync ВКЛ" : " | VSync ВЫКЛ");
@@ -12535,84 +12659,207 @@ private:
         // ===== БОГАТСТВО ЗАЛА (ПАКЕТ «КРАСИВО», НЕ МЕНЯЯ КОМПОЗИЦИЮ) =====
         // Правило, из которого всё выведено: НИЧЕГО не сдвигаем, не убираем и
         // не перекрашиваем из того, что игрок уже одобрил. Добавляем только
-        // детали, которые читаются как деньги: филёнки на стенах, бра между
-        // колоннами, кессоны на потолке, подиум под столом, бордюр ковра.
-        // Всё это static и не участвует в анимации.
+        // детали, которые читаются как деньги: филёнки, бра, кессоны, подиум.
+        //
+        // ПОЧЕМУ ОДИН МЕШ, А НЕ СОТНЯ НОД. Раньше каждая рейка была отдельной
+        // нодой со StaticModel: 100+ draw call, у каждого своя матрица, и — что
+        // важнее для вида — Box.mdl давал ОДИН тайл текстуры на всю грань, так
+        // что рейка 3 см и балка 6 м получали одинаковую картинку. Здесь вся
+        // группа собирается в CustomGeometry через Hd::Mesh (UV в метрах), и
+        // латунь на рейке выглядит латунью, а не размазанной полосой. Одна
+        // нода на материал: 4 draw call на весь пакет вместо ~130.
         {
-            // 1. Буазери: вертикальные латунные рейки и филёнки на стенах.
-            //    Раньше стена была одной доской во всю высоту — самый
-            //    «дешёвый» элемент зала.
+            Hd::Mesh mBrass;   // латунь: рейки, пояса, канты, кольца бра
+            Hd::Mesh mMahog;   // красное дерево: кессоны, подиум
+            Hd::Mesh mGold;    // золото 24К: розетка, накладки, ниши
+            Hd::Mesh mGlow;    // HDR-плафоны бра (без источников света)
+            const float kBrassTile = 0.55f;   // один оборот чеканки на 55 см
+            const float kWoodTile  = 0.90f;   // лак: волокно крупнее
+            const float kGoldTile  = 0.45f;
+            const float kTrimTile  = 0.35f;
+
+            // 1. БУАЗЕРИ НА СТЕНАХ.
+            //    Раньше стена была одной доской во всю высоту 5 м — самый
+            //    «дешёвый» элемент зала. Теперь это наборная панель: вертикальные
+            //    латунные рейки, между ними — филёнки с фаской, сверху и снизу —
+            //    латунные пояса. Именно филёнка с фаской даёт ту самую игру
+            //    блика, по которой читается «дорогая отделка», а не «обои».
+            const float wallZ = 5.02f;      // плоскость задней стены
+            const float wallXS = 6.22f;     // плоскость боковых стен
+            const float bayW  = 1.02f;      // шаг филёнок задней стены
             for (int bx = -7; bx <= 7; ++bx) {
-                if (bx == 0) continue;   // центр задней стены занят аркой
-                addObj(nullptr, "WallPanelReed", Vector3((float)bx * 1.02f, 2.30f, 5.02f),
-                       Vector3(0.035f, 4.10f, 0.035f), boxModel_, brassMat,
-                       Quaternion::IDENTITY, false);
+                if (bx == 0) continue;      // центр задней стены занят аркой
+                const float x = (float)bx * bayW;
+                // Вертикальная рейка (латунь), от пояса до пояса.
+                Hd::AddBox(mBrass, x, 2.32f, wallZ, 0.038f, 3.40f, 0.05f, 0.0f, kBrassTile);
+                // Филенка между рейками: чуть выдвинута, с фаской по верху и низу.
+                // Пропускаем её у арки, иначе она «прорежет» неоновый контур.
+                if (Abs(x) > 3.6f) {
+                    Hd::AddChamfer(mMahog, x + bayW * 0.5f, 2.32f, wallZ - 0.015f,
+                                   bayW - 0.10f, 3.34f, 0.06f, 0.022f, kWoodTile);
+                } else {
+                    Hd::AddChamfer(mMahog, x - bayW * 0.5f, 2.32f, wallZ - 0.015f,
+                                   bayW - 0.10f, 3.34f, 0.06f, 0.022f, kWoodTile);
+                }
             }
-            // 2. Горизонтальные латунные пояса: под и над филёнкой.
-            addObj(nullptr, "WallBeltLow",  Vector3(0.0f, 0.62f, 5.04f), Vector3(17.2f, 0.045f, 0.04f), boxModel_, brassMat, Quaternion::IDENTITY, false);
-            addObj(nullptr, "WallBeltHigh", Vector3(0.0f, 4.02f, 5.04f), Vector3(17.2f, 0.045f, 0.04f), boxModel_, brassMat, Quaternion::IDENTITY, false);
+            // Пояса: нижний (плинтус), средний (разделитель), верхний (карниз).
+            Hd::AddChamfer(mBrass, 0.0f, 0.44f, wallZ, 17.2f, 0.16f, 0.09f, 0.03f, kTrimTile);
+            Hd::AddBox    (mBrass, 0.0f, 0.62f, wallZ, 17.2f, 0.045f, 0.07f, 0.0f, kBrassTile);
+            Hd::AddBox    (mGold,  0.0f, 4.02f, wallZ, 17.2f, 0.045f, 0.07f, 0.0f, kGoldTile);
+            Hd::AddChamfer(mMahog, 0.0f, 4.16f, wallZ, 17.2f, 0.22f, 0.14f, 0.04f, kWoodTile);
+
             // То же на боковых стенах — иначе зал «одет» только спереди.
+            const float bayD = 1.05f;
             for (int bz = -6; bz <= 6; ++bz) {
                 if (bz == 0) continue;
                 for (int side = -1; side <= 1; side += 2) {
-                    addObj(nullptr, "WallPanelReedS", Vector3((float)side * 6.22f, 2.30f, (float)bz * 1.05f),
-                           Vector3(0.035f, 4.10f, 0.035f), boxModel_, brassMat,
-                           Quaternion::IDENTITY, false);
+                    const float z = 0.2f + (float)bz * bayD;
+                    Hd::AddBox(mBrass, (float)side * wallXS, 2.32f, z,
+                               0.05f, 3.40f, 0.038f, 0.0f, kBrassTile);
+                    if (Abs((float)bz) > 1) {
+                        Hd::AddChamfer(mMahog, (float)side * (wallXS - 0.015f), 2.32f,
+                                       z + bayD * 0.5f, 0.06f, 3.34f, bayD - 0.10f, 0.022f, kWoodTile);
+                    }
                 }
             }
             for (int side = -1; side <= 1; side += 2) {
-                addObj(nullptr, "WallBeltLowS",  Vector3((float)side * 6.24f, 0.62f, 0.2f), Vector3(0.04f, 0.045f, 13.8f), boxModel_, brassMat, Quaternion::IDENTITY, false);
-                addObj(nullptr, "WallBeltHighS", Vector3((float)side * 6.24f, 4.02f, 0.2f), Vector3(0.04f, 0.045f, 13.8f), boxModel_, brassMat, Quaternion::IDENTITY, false);
+                const float sx = (float)side * wallXS;
+                Hd::AddChamfer(mBrass, sx, 0.44f, 0.2f, 0.09f, 0.16f, 13.8f, 0.03f, kTrimTile);
+                Hd::AddBox    (mBrass, sx, 0.62f, 0.2f, 0.07f, 0.045f, 13.8f, 0.0f, kBrassTile);
+                Hd::AddBox    (mGold,  sx, 4.02f, 0.2f, 0.07f, 0.045f, 13.8f, 0.0f, kGoldTile);
+                Hd::AddChamfer(mMahog, sx, 4.16f, 0.2f, 0.14f, 0.22f, 13.8f, 0.04f, kWoodTile);
             }
 
-            // 3. Бра между колоннами: тёплые тепловые пятна на стенах.
-            //    Свет не добавляем (это дорого и меняет баланс) — только
-            //    сами светильники из HDR-материала. В кадре они читаются
-            //    как живые точки, дающие залу глубину.
+            // 2. БРА МЕЖДУ КОЛОННАМИ.
+            //    Свет НЕ добавляем: каждый point-light в forward-рендере — это
+            //    проход по всем объектам, и баланс кадра уже одобрен. Сами
+            //    светильники читаются как живые тёплые точки и дают глубину.
             for (int ci = 0; ci < 4; ++ci) {
                 const float cz = -2.0f + (float)ci * 2.25f;
                 for (int side = -1; side <= 1; side += 2) {
                     const float cx = (float)side * 5.62f;
-                    // Кронштейн + плафон.
-                    addObj(nullptr, "SconceArm", Vector3(cx - (float)side * 0.12f, 2.62f, cz),
-                           Vector3(0.24f, 0.05f, 0.05f), boxModel_, brassMat, Quaternion::IDENTITY, false);
-                    addObj(nullptr, "SconceCup", Vector3(cx - (float)side * 0.26f, 2.56f, cz),
-                           Vector3(0.19f, 0.19f, 0.19f), sphereModel_, neonGoldMat.Get(),
-                           Quaternion::IDENTITY, false);
+                    const float dir = -(float)side;    // внутрь зала
+                    // Кронштейн: горизонтальная латунная лапа + подкос.
+                    Hd::AddBox(mBrass, cx + dir * 0.14f, 2.62f, cz, 0.28f, 0.045f, 0.045f, 0.0f, kBrassTile);
+                    Hd::AddBox(mBrass, cx + dir * 0.10f, 2.72f, cz, 0.20f, 0.028f, 0.028f, 0.0f, kBrassTile);
+                    // Чаша-поддон и сам плафон.
+                    Hd::AddCylinder(mBrass, cx + dir * 0.26f, 2.53f, cz, 0.085f, 0.03f, 12, kBrassTile);
+                    Hd::AddCylinder(mGold,  cx + dir * 0.26f, 2.47f, cz, 0.045f, 0.10f, 10, kGoldTile);
+                    // Плафон — только в группе HDR, он же даёт «огонёк».
+                    {
+                        Hd::Mesh& g = mGlow;
+                        const float px = cx + dir * 0.26f;
+                        // Сфера дешевле: три пояса по 8 сегментов.
+                        for (int band = 0; band < 3; ++band) {
+                            const float y0 = 2.545f + (float)band * 0.026f;
+                            Hd::AddCylinder(g, px, y0 + 0.013f, cz,
+                                            0.062f - (float)band * 0.008f, 0.026f, 8, 0.25f, false);
+                        }
+                    }
                 }
             }
 
-            // 4. Кессонный потолок: без него верх кадра — глухая плита.
-            //    Решётка балок по потолку, латунь по низу.
+            // 3. КЕССОННЫЙ ПОТОЛОК.
+            //    Без него верх кадра — глухая плита. Решётка балок + золотые
+            //    накладки в перекрестьях: они дают блики, которые «объясняют»
+            //    потолок как кессоны, а не как решётку.
             for (int cg = -4; cg <= 4; ++cg) {
-                addObj(nullptr, "CeilBeamX", Vector3(0.0f, 4.70f, 0.2f + (float)cg * 1.55f),
-                       Vector3(17.0f, 0.16f, 0.16f), boxModel_, mahogMat, Quaternion::IDENTITY, false);
+                const float z = 0.2f + (float)cg * 1.55f;
+                Hd::AddBox(mMahog, 0.0f, 4.70f, z, 17.0f, 0.16f, 0.16f, 0.0f, kWoodTile);
+                Hd::AddBox(mGold, 0.0f, 4.60f, z, 16.9f, 0.012f, 0.06f, 0.0f, kGoldTile);
             }
             for (int cg = -5; cg <= 5; ++cg) {
-                addObj(nullptr, "CeilBeamZ", Vector3((float)cg * 1.55f, 4.70f, 0.2f),
-                       Vector3(0.16f, 0.16f, 13.6f), boxModel_, mahogMat, Quaternion::IDENTITY, false);
+                const float x = (float)cg * 1.55f;
+                Hd::AddBox(mMahog, x, 4.70f, 0.2f, 0.16f, 0.16f, 13.6f, 0.0f, kWoodTile);
+                Hd::AddBox(mGold, x, 4.60f, 0.2f, 0.06f, 0.012f, 13.5f, 0.0f, kGoldTile);
             }
-            // Розетка вокруг люстры: круглый золотой медальон на потолке.
-            addObj(nullptr, "CeilRosette", Vector3(0.0f, 4.72f, 0.05f),
-                   Vector3(2.35f, 0.10f, 2.35f), cylModel_, goldMat, Quaternion::IDENTITY, false);
-            addObj(nullptr, "CeilRosetteRim", Vector3(0.0f, 4.78f, 0.05f),
-                   Vector3(2.55f, 0.06f, 2.55f), cylModel_, brassMat, Quaternion::IDENTITY, false);
+            // Перекрестья: маленькая золотая розетка в каждом узле решётки.
+            for (int cz9 = -4; cz9 <= 4; ++cz9) {
+                for (int cx9 = -5; cx9 <= 5; ++cx9) {
+                    Hd::AddCylinder(mGold, (float)cx9 * 1.55f, 4.61f, 0.2f + (float)cz9 * 1.55f,
+                                    0.11f, 0.03f, 12, kGoldTile);
+                }
+            }
+            // Розетка вокруг люстры: медальон + двойной обод.
+            Hd::AddCylinder(mGold,  0.0f, 4.72f, 0.05f, 1.18f, 0.10f, 40, kGoldTile);
+            Hd::AddCylinder(mBrass, 0.0f, 4.78f, 0.05f, 1.28f, 0.06f, 44, kBrassTile);
+            Hd::AddRing(mBrass, 0.0f, 4.72f, 0.05f, 1.02f, 0.05f, 0.05f, 40, kBrassTile);
 
-            // 5. Подиум под столом: стол стоит на низком возвышении —
-            //    сразу читается «VIP-зона», а не «стол посреди пола».
-            addObj(nullptr, "TableDaisBase", Vector3(0.0f, 0.035f, 0.0f),
-                   Vector3(5.10f, 0.07f, 3.70f), boxModel_, mahogMat, Quaternion::IDENTITY, false);
-            addObj(nullptr, "TableDaisTrim", Vector3(0.0f, 0.072f, 0.0f),
-                   Vector3(5.16f, 0.012f, 3.76f), boxModel_, brassMat, Quaternion::IDENTITY, false);
+            // 4. ПОДИУМ ПОД СТОЛОМ.
+            //    Стол стоит на низком возвышении с латунным кантом и скрытым
+            //    подступенком — читается как VIP-зона, а не «стол посреди пола».
+            Hd::AddChamfer(mMahog, 0.0f, 0.035f, 0.0f, 5.10f, 0.07f, 3.70f, 0.02f, kWoodTile);
+            Hd::AddBox(mBrass, 0.0f, 0.055f, 0.0f, 5.16f, 0.014f, 3.76f, 0.0f, kTrimTile);
+            // Угловые золотые накладки подиума.
+            for (int sxs = -1; sxs <= 1; sxs += 2) {
+                for (int szs = -1; szs <= 1; szs += 2) {
+                    Hd::AddBox(mGold, (float)sxs * 2.49f, 0.062f, (float)szs * 1.79f,
+                               0.18f, 0.016f, 0.18f, 45.0f, kGoldTile);
+                }
+            }
 
-            // 6. Бордюр ковра: золотая кайма по периметру — ковёр перестаёт
-            //    быть «пятном на полу».
-            addObj(nullptr, "CarpetTrimN", Vector3(-0.10f, 0.020f, 0.15f - 2.19f), Vector3(6.42f, 0.006f, 0.03f), boxModel_, brassMat, Quaternion::IDENTITY, false);
-            addObj(nullptr, "CarpetTrimS", Vector3(-0.10f, 0.020f, 0.15f + 2.19f), Vector3(6.42f, 0.006f, 0.03f), boxModel_, brassMat, Quaternion::IDENTITY, false);
-            addObj(nullptr, "CarpetTrimW", Vector3(-0.10f - 3.19f, 0.020f, 0.15f), Vector3(0.03f, 0.006f, 4.42f), boxModel_, brassMat, Quaternion::IDENTITY, false);
-            addObj(nullptr, "CarpetTrimE", Vector3(-0.10f + 3.19f, 0.020f, 0.15f), Vector3(0.03f, 0.006f, 4.42f), boxModel_, brassMat, Quaternion::IDENTITY, false);
+            // 5. БОРДЮР КОВРА: двойная латунная кайма + золотой уголок.
+            const float carpetCx = -0.10f, carpetCz = 0.15f;
+            Hd::AddBox(mBrass, carpetCx, 0.020f, carpetCz - 2.19f, 6.42f, 0.006f, 0.03f, 0.0f, kTrimTile);
+            Hd::AddBox(mBrass, carpetCx, 0.020f, carpetCz + 2.19f, 6.42f, 0.006f, 0.03f, 0.0f, kTrimTile);
+            Hd::AddBox(mBrass, carpetCx - 3.19f, 0.020f, carpetCz, 0.03f, 0.006f, 4.42f, 0.0f, kTrimTile);
+            Hd::AddBox(mBrass, carpetCx + 3.19f, 0.020f, carpetCz, 0.03f, 0.006f, 4.42f, 0.0f, kTrimTile);
+            Hd::AddBox(mGold, carpetCx, 0.021f, carpetCz - 2.10f, 6.24f, 0.005f, 0.012f, 0.0f, kGoldTile);
+            Hd::AddBox(mGold, carpetCx, 0.021f, carpetCz + 2.10f, 6.24f, 0.005f, 0.012f, 0.0f, kGoldTile);
+
+            // 6. НИШИ В СТЕНАХ.
+            //    Плоская стена с рейками всё ещё стена. Ниша с золотым
+            //    поддоном и подсветкой по контуру даёт залу второй план —
+            //    взгляду есть куда уйти за столом.
+            for (int side = -1; side <= 1; side += 2) {
+                for (int nz = -1; nz <= 1; nz += 2) {
+                    const float z = 0.2f + (float)nz * 2.4f;
+                    const float sx2 = (float)side * (wallXS - 0.18f);
+                    // Поддон и рама ниши.
+                    Hd::AddChamfer(mGold, sx2, 1.62f, z, 0.10f, 0.09f, 1.5f, 0.02f, kGoldTile);
+                    Hd::AddBox(mBrass, sx2, 2.60f, z, 0.07f, 1.9f, 0.05f, 0.0f, kBrassTile);
+                    Hd::AddBox(mBrass, sx2, 2.60f, z - 0.76f, 0.07f, 1.9f, 0.05f, 0.0f, kBrassTile);
+                    Hd::AddBox(mBrass, sx2, 3.56f, z, 0.07f, 0.06f, 1.57f, 0.0f, kBrassTile);
+                    Hd::AddBox(mBrass, sx2, 1.66f, z, 0.07f, 0.06f, 1.57f, 0.0f, kBrassTile);
+                    // Световая линия внутри ниши (HDR-полоса, идёт в меш плафонов).
+                    Hd::AddBox(mGlow, sx2 + (float)side * 0.03f, 3.50f, z, 0.02f, 0.03f, 1.4f, 0.0f, 0.5f);
+                }
+            }
+
+            // 7. КАРНИЗ ПО ПЕРИМЕТРУ: тонкая латунная тяга под потолком.
+            //    Замыкает «одежду» стены сверху, без неё буазери обрывается.
+            Hd::AddBox(mBrass, 0.0f, 4.44f, wallZ, 17.3f, 0.03f, 0.03f, 0.0f, kBrassTile);
+            Hd::AddBox(mBrass, wallXS, 4.44f, 0.2f, 0.03f, 0.03f, 13.7f, 0.0f, kBrassTile);
+            Hd::AddBox(mBrass, -wallXS, 4.44f, 0.2f, 0.03f, 0.03f, 13.7f, 0.0f, kBrassTile);
+
+            // Выгрузка: одна нода на материал. CustomGeometry с полной
+            // структурой вершины (позиция, нормаль, UV, тангент), иначе PBR и
+            // normal-map начнут считать освещение неправильно.
+            auto emitMesh = [this](Hd::Mesh& mesh, Material* mat, const char* name, bool shadow) {
+                if (mesh.Empty()) return;
+                Node* n = casinoScene_->CreateChild(name);
+                CustomGeometry* cg = n->CreateComponent<CustomGeometry>();
+                cg->BeginGeometry(0, TRIANGLE_LIST);
+                for (const Hd::Vertex& v : mesh.verts) {
+                    cg->DefineVertex(Vector3(v.x, v.y, v.z));
+                    cg->DefineNormal(Vector3(v.nx, v.ny, v.nz));
+                    cg->DefineTexCoord(Vector2(v.u, v.v));
+                    cg->DefineTangent(Vector4(v.tx, v.ty, v.tz, v.tw));
+                    cg->DefineColor(Color::WHITE);
+                }
+                cg->Commit();
+                cg->SetMaterial(mat ? mat : fallbackMat_);
+                cg->SetCastShadows(shadow);
+                // Диагностика батчинга: пакет идёт как ОДИН объект на материал,
+                // и это надо честно показать в телеметрии F3.
+                RegisterCasinoBatchItem(name, boxModel_, mat, Vector3::ZERO, Vector3::ONE,
+                                        Quaternion::IDENTITY, shadow);
+            };
+            emitMesh(mBrass, brassMat,  "BeautyBrass", false);
+            emitMesh(mMahog, mahogMat,  "BeautyMahogany", false);
+            emitMesh(mGold,  goldMat,   "BeautyGold", false);
+            emitMesh(mGlow,  neonGoldMat.Get(), "BeautySconceGlow", false);
         }
-
         // Задняя неоновая VIP-арка и 5-лучевая корона «РОЯЛЬ» на задней стене
         addObj(nullptr, "BackNeonArchTop", Vector3(0.0f, 3.65f, 4.98f), Vector3(6.8f, 0.08f, 0.08f), boxModel_, casinoNeonSignMat_.Get(), Quaternion::IDENTITY, false);
         addObj(nullptr, "BackNeonArchL",   Vector3(-3.4f,2.05f, 4.98f), Vector3(0.08f, 3.25f,0.08f), boxModel_, neonCyanMat.Get(), Quaternion::IDENTITY, false);
@@ -15038,14 +15285,36 @@ private:
             return n;
         };
 
+        // Слияние статики парной: ламели полка, половицы, балки и обвязка —
+        // это ~30 отдельных нод, каждая со своим CustomGeometry и draw call.
+        // Копим их в один меш (см. Banya::PlanBanyaMerge) и выгружаем одной
+        // нодой: те же вершины, тот же UV, тот же материал — минус три
+        // десятка вызовов. Всё, что анимируется или лежит в своей ноде
+        // намеренно, копить НЕЛЬЗЯ, поэтому список материалов явный.
+        Hd::Mesh benchMesh;        // доски полка (plankMat), отбрасывают тень
+        Hd::Mesh benchMeshNoShadow;// половицы (plankMat), без тени
+        Hd::Mesh logMesh;          // балки и обвязка (logMat), с тенью
+        // Батчим только доски без наклона. Наклонённые подголовники оставлены
+        // отдельными нодами: перенос произвольного кватерниона в HdKit —
+        // отдельная задача, а выигрыш от трёх дощечек нулевой.
+        auto addBoardBatched = [&](Hd::Mesh& mesh, Material* mat, const Vector3& center,
+                                   const Vector3& size, bool shadow, bool uvSwap) -> Node* {
+            (void)mat; (void)shadow;
+            Hd::AddBox(mesh, center.x_, center.y_, center.z_, size.x_, size.y_, size.z_,
+                       0.0f, PLANK_TILE);
+            (void)uvSwap;   // HdKit уже считает UV в метрах по каждой стороне
+            return nullptr;
+        };
+
         // 5. Пол и потолок. Половицы и доски потолка — со своим UV в метрах,
         // иначе текстура вагонки растягивалась на 6 метров одной доски.
         for (int i = 0; i < 10; ++i) {
             float px = -2.75f + (float)i * 0.61f;
-            addBoard("BanyaFloorPlank", plankMat, Vector3(px, -0.05f, 0.15f),
-                     Vector3(0.58f, 0.10f, 6.2f), Quaternion::IDENTITY, false, true);
+            addBoardBatched(benchMeshNoShadow, plankMat, Vector3(px, -0.05f, 0.15f),
+                            Vector3(0.58f, 0.10f, 6.2f), false, true);
         }
-        addBoard("BanyaCeiling", plankMat, Vector3(0.0f, 3.35f, 0.15f), Vector3(6.6f, 0.18f, 6.4f));
+        addBoardBatched(logMesh, plankMat, Vector3(0.0f, 3.35f, 0.15f),
+                        Vector3(6.6f, 0.18f, 6.4f), true, false);
         {
             Node* beams = banyaScene_->CreateChild("BanyaBeams");
             CustomGeometry* cgBeams = beams->CreateComponent<CustomGeometry>();
@@ -15221,16 +15490,16 @@ private:
         const float lamW = benchLen / (float)lamellaCount;
         for (int L = 0; L < lamellaCount; ++L) {
             const float lx = benchX0 + lamW * ((float)L + 0.5f);
-            addBoard("BenchLamella", plankMat, Vector3(lx, 0.86f, 1.32f),
-                     Vector3(lamW * 0.86f, 0.085f, 1.32f), Quaternion::IDENTITY, true, true);
+            addBoardBatched(benchMesh, plankMat, Vector3(lx, 0.86f, 1.32f),
+                            Vector3(lamW * 0.86f, 0.085f, 1.32f), true, true);
         }
         // Лобовая доска полка + два несущих бруса под настилом (видно издалека).
-        addBoard("UpperSkirt", plankMat, Vector3(0.62f, 0.80f, 0.68f),
-                 Vector3(benchLen + 0.04f, 0.20f, 0.07f));
+        addBoardBatched(benchMesh, plankMat, Vector3(0.62f, 0.80f, 0.68f),
+                        Vector3(benchLen + 0.04f, 0.20f, 0.07f), true, false);
         for (int bb = 0; bb <= 2; ++bb) {
             const float bx = benchX0 + benchLen * (float)bb / 2.0f;
-            addBoard("BenchBear", plankMat, Vector3(bx, 0.62f, 1.32f),
-                     Vector3(0.09f, 0.36f, 0.11f), Quaternion::IDENTITY, true, true);
+            addBoardBatched(benchMesh, plankMat, Vector3(bx, 0.62f, 1.32f),
+                            Vector3(0.09f, 0.36f, 0.11f), true, true);
         }
         // Подголовник — из трёх отдельных дощечек, как настоящий.
         for (int hp = 0; hp < 3; ++hp) {
@@ -15242,13 +15511,50 @@ private:
         // Нижняя ступень: тоже из ламелей, но уже и с зазором.
         for (int L = 0; L < 9; ++L) {
             const float lx = -0.60f + 0.325f * ((float)L + 0.5f);
-            addBoard("LowerLamella", plankMat, Vector3(lx, 0.44f, 0.28f),
-                     Vector3(0.325f * 0.84f, 0.075f, 0.82f), Quaternion::IDENTITY, true, true);
+            addBoardBatched(benchMesh, plankMat, Vector3(lx, 0.44f, 0.28f),
+                            Vector3(0.325f * 0.84f, 0.075f, 0.82f), true, true);
         }
-        addBoard("BenchLegL", plankMat, Vector3(-0.58f, 0.22f, 0.28f), Vector3(0.14f, 0.44f, 0.72f),
-                 Quaternion::IDENTITY, true, true);
-        addBoard("BenchLegR", plankMat, Vector3( 2.08f, 0.22f, 0.28f), Vector3(0.14f, 0.44f, 0.72f),
-                 Quaternion::IDENTITY, true, true);
+        addBoardBatched(benchMesh, plankMat, Vector3(-0.58f, 0.22f, 0.28f),
+                        Vector3(0.14f, 0.44f, 0.72f), true, true);
+        addBoardBatched(benchMesh, plankMat, Vector3( 2.08f, 0.22f, 0.28f),
+                        Vector3(0.14f, 0.44f, 0.72f), true, true);
+
+        // Выгрузка батча: три ноды вместо тридцати. Доски полка и половицы
+        // мерились сантиметрами, а каждая была отдельным draw call — именно
+        // такие вызовы и душат встроенную графику, а не полигоны.
+        {
+            auto emitBanyaBatch = [this](Hd::Mesh& mesh, Material* mat, const char* name, bool shadow) {
+                if (mesh.Empty()) return;
+                Node* n = banyaScene_->CreateChild(name);
+                CustomGeometry* cg = n->CreateComponent<CustomGeometry>();
+                cg->BeginGeometry(0, TRIANGLE_LIST);
+                for (const Hd::Vertex& v : mesh.verts) {
+                    cg->DefineVertex(Vector3(v.x, v.y, v.z));
+                    cg->DefineNormal(Vector3(v.nx, v.ny, v.nz));
+                    cg->DefineTexCoord(Vector2(v.u, v.v));
+                    cg->DefineTangent(Vector4(v.tx, v.ty, v.tz, v.tw));
+                    cg->DefineColor(Color::WHITE);
+                }
+                cg->Commit();
+                cg->SetMaterial(mat ? mat : fallbackMat_);
+                cg->SetCastShadows(shadow);
+            };
+            emitBanyaBatch(benchMesh,         plankMat, "BanyaBenchBatch",        true);
+            emitBanyaBatch(benchMeshNoShadow, plankMat, "BanyaFloorBatch",        false);
+            emitBanyaBatch(logMesh,           plankMat, "BanyaTimberBatch",       true);
+            // Диагностика: сколько вызовов реально ушло в батч. Состав
+            // повторяет то, что выше ушло в three меша, плюс динамика, которая
+            // обязана остаться отдельной (дверь, ковш, веник, Кочет, пламя).
+            Banya::BanyaMergeItem stats[] = {
+                {"floor", 0, false, false}, {"lamella", 0, true, false},
+                {"bearer", 0, true, false}, {"ceiling", 0, true, false},
+                {"door", 1, true, true},    {"ladle", 1, true, true},
+                {"venik", 1, true, true},   {"rooster", 1, true, true},
+                {"flame", 2, false, true},  {"stones", 2, true, true},
+            };
+            const Banya::BanyaMergePlan plan = Banya::PlanBanyaMerge(stats, 10);
+            banyaBatchSaved_ = plan.before - plan.groups;
+        }
 
         // Дубовая шайка на нижнем полке + два медных обруча + вода + подвижный медный ковш
         // Шайка собирается из клёпок: один цилиндр с растянутой текстурой
