@@ -219,14 +219,14 @@
               "-DAUTO_FETCH_URHO3D=OFF"
               "-DBUILD_GAME=ON"
               "-DURHO3D_HOME=${urho3d}"
-              "-DTEX_SIZE=1024"
+              "-DTEX_SIZE=2048"
             ];
 
             postBuild = ''
               if [ ! -f ../Data/Sounds/BanyaSteam.wav ] || [ ! -f ../Data/Sounds/Shot_Railgun.wav ]; then
                 (cd .. && python3 tools/gen_sounds.py)
               fi
-              ./gen_textures_4k ./generated_textures 1024
+              ./gen_textures_4k ./generated_textures 2048
             '';
 
             doCheck = true;

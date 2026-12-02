@@ -47,6 +47,8 @@ def main():
     src = SRC.read_text(encoding="utf-8", errors="ignore")
     build = BUILD.read_text(encoding="utf-8", errors="ignore")
     gen = GEN.read_text(encoding="utf-8", errors="ignore")
+    cmake = (ROOT / "CMakeLists.txt").read_text(encoding="utf-8", errors="ignore")
+    nix = (ROOT / "flake.nix").read_text(encoding="utf-8", errors="ignore")
 
     print("== 1. Одобренная композиция не сдвинута ==")
     # Камера зала — тот самый ракурс, который игрок просил вернуть.
@@ -87,23 +89,36 @@ def main():
     beauty_start = src.find("ПАКЕТ «КРАСИВО»")
     check(beauty_start > 0, "пакет деталей в сцене есть")
     if beauty_start > 0:
-        beauty = src[beauty_start:beauty_start + 9000]
+        beauty_end = src.find("// Задняя неоновая VIP-арка", beauty_start)
+        check(beauty_end > beauty_start, "пакет ограничен якорем арки")
+        beauty = src[beauty_start:beauty_end]
         check("CreateComponent<Light>" not in beauty,
               "пакет не добавляет источников света")
         check("SetCastShadows(true)" not in beauty,
               "пакет не добавляет тени (дорого и меняет вид)")
-        # Каждый новый объект обязан быть плоским декором с явным именем.
-        names = re.findall(r'addObj\([^,]+,\s*"([A-Za-z0-9]+)"', beauty)
-        check(len(names) >= 20, "деталей действительно много, а не три штуки")
-        check(all(n and n[0].isupper() for n in names), "у всех деталей вменяемые имена")
+        # Пакет теперь собирается в 4 меша (HdKit) — по одному на материал,
+        # вместо сотни StaticModel. Поэтому «много деталей» проверяем по
+        # вызовам построителя, а не по addObj.
+        calls = re.findall(r'Hd::(?:AddBox|AddChamfer|AddCylinder|AddRing)\(', beauty)
+        # Часть деталей идёт в циклах (рейки, бра, кессоны), поэтому реальных
+        # примитивов на порядок больше: 27 вызовов в тексте при 15 итерациях
+        # буазери и 36 узлах кессонов дают сотни.
+        check(len(calls) >= 20, f"примитивов в тексте много ({len(calls)})")
+        loops = re.findall(r'for \(int (?:bx|bz|cg|cx9|cz9|ci|side|nz|sxs|szs)', beauty)
+        check(len(loops) >= 8, f"детали идут пачками в циклах ({len(loops)} циклов)")
+        emits = re.findall(r'emitMesh\(', beauty)
+        check(len(emits) == 4, "пакет выгружается как 4 меша (латунь/дерево/золото/плафоны)")
+        check("Hd::Mesh" in beauty, "геометрия собирается в меш-буфер, а не в ноды")
 
     print("== 5. Качество тянем ВВЕРХ, а не в компромисс ==")
     # Главная дешёвая победа: в репозитории текстуры 1024, а генератор
     # умеет 4096. Это не «перекомпоновка», это просто больше деталей.
-    check("TEX_SIZE:-\x31\x30\x32\x34" in build or 'TEX_SIZE:-1024' in build,
-          "дефолт сборки — 1024 (это и есть '4K по названию, 1K по факту')")
+    check("TEX_SIZE:-2048" in build,
+          "дефолт сборки поднят до 2048 (1024 мылил сукно в двух метрах)")
     check("--4k)" in build and "TEX_SIZE=4096" in build,
           "сборка умеет 4096 одной опцией")
+    check('TEX_SIZE "2048"' in cmake, "CMake-дефолт тоже 2048")
+    check('"-DTEX_SIZE=2048"' in nix, "Nix-сборка не откатывается на 1024")
     check("genCasinoFelt4K" in gen and "genCasinoGold4K" in gen,
           "генератор рисует сукно/латунь в любом размере")
     # Материал сцены обязан брать HD-набор, а не фолбэк с плоским цветом.
@@ -113,6 +128,16 @@ def main():
           "латунь клонируется из HD-материала")
     check('hdCasinoMahogany_ ? SharedPtr<Material>(hdCasinoMahogany_->Clone())' in src,
           "лак колеса из HD-материала")
+
+    print("== 5b. Настройки не врут про bloom ==")
+    # Строка называлась «HDR Bloom + ACES Tonemap», хотя bloom в казино обязан
+    # быть выключен всегда. Название настройки, которое не соответствует
+    # поведению, — та же регрессия, только для глаз игрока.
+    check("HDR Bloom + ACES Tonemap" not in src,
+          "в настройках нет строки, обещающей bloom, которого нет")
+    check("Тонмаппинг: HDR / SDR" in src, "строка честно называется тонмаппингом")
+    check('casinoRenderPath_->SetEnabled("BloomHDR", false)' in src,
+          "и при этом bloom казино по-прежнему выключен")
 
     print("== 6. Анизотропия: бесплатная резкость в перспективе ==")
     # На наклонном сукне и полу 1x-фильтрация мылит текстуру уже в 2 м.
