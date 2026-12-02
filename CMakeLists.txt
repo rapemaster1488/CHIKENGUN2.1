@@ -178,6 +178,17 @@ else()
     target_compile_options(test_banya_batch PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
 endif()
 add_test(NAME BanyaBatch COMMAND test_banya_batch)
+
+# Разрешение коллизий игрока: «вылезти из стены», sweep против
+# туннелирования на высокой скорости и скольжение вдоль стен.
+add_executable(test_move_solve tests/test_move_solve.cpp)
+target_include_directories(test_move_solve PRIVATE src)
+if(MSVC)
+    target_compile_options(test_move_solve PRIVATE /O2 /W3 /EHsc /UNDEBUG)
+else()
+    target_compile_options(test_move_solve PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME MoveSolve COMMAND test_move_solve)
 set_tests_properties(CorePhysicsAndAssets PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "CHIKENGUN_DATA_DIR=${CMAKE_CURRENT_SOURCE_DIR}/Data"

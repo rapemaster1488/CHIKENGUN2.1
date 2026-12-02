@@ -123,6 +123,9 @@
 // HdKit — конструктор геометрии с UV в метрах и слиянием в один меш: одна
 // нода = один draw call на материал вместо сотни StaticModel.
 #include "HdKit.h"
+// Разрешение коллизий игрока: выталкивание ИЗ стены, sweep против
+// туннелирования и скольжение вдоль стен. Проверено tests/test_move_solve.cpp.
+#include "MoveSolve.h"
 // Экономика скинов: магазин, рынок, апгрейдер, кейсы. Логика и баланс
 // проверены tests/test_skin_economy.cpp и test_skin_inventory.cpp; здесь
 // только состояние игрока и связь с UI.
@@ -1110,6 +1113,7 @@ private:
     float casinoSlowMs_ = 0.0f;        // замер кадра для телеметрии (не влияет на вид)
     int   banyaBatchSaved_ = 0;        // сколько draw call снял батч парной
     SharedPtr<Material> contactShadowMat_;  // мягкая контактная тень под объектами
+    int lastStuckFrames_ = 0;               // диагностика: сколько кадров игрок был в геометрии
     float casinoPerfAccum_ = 0.0f;     // накопленное время замера
     int   casinoPerfFrames_ = 0;
     SharedPtr<Light> casinoSpotLight_; // spot на колесо (тени по ступени)
@@ -5171,6 +5175,24 @@ private:
             "SHADOW: " + String(gfxShadowIdx_ > 0 ? "on" : "off") + " normal-offset\n"
             "TRIS: " + String(ren ? ren->GetNumPrimitives() : 0) +
             "  BATCHES: " + String(ren ? ren->GetNumBatches() : 0);
+        // ── Позиция и «в геометрии ли я» ─────────────────────────────────
+        // Без этих двух чисел спор «я провалился в стену» неразрешим: игрок
+        // не может сказать, ГДЕ именно это было, а я не могу воспроизвести.
+        // Формат печатается всегда (копируется из окна телеметрии).
+        if (cameraNode_) {
+            const Vector3 cp = cameraNode_->GetPosition();
+            const Vector3 feet(cp.x_, cp.y_ - eyeHeight_, cp.z_);
+            const float ph = isCrouching_ ? GameConstants::PLAYER_HEIGHT_CROUCH
+                                          : GameConstants::PLAYER_HEIGHT;
+            const bool inGeom = BlockedLite(Vector3(feet.x_, feet.y_ + 0.40f, feet.z_), 0.35f,
+                                            Collision::STATIC_MASK | Collision::BARREL_MASK)
+                             || BlockedLite(Vector3(feet.x_, feet.y_ + ph - 0.45f, feet.z_), 0.35f,
+                                            Collision::STATIC_MASK | Collision::BARREL_MASK);
+            info += String("\nPOS: ") + String(cp.x_, 1) + " " + String(cp.y_, 1) + " " + String(cp.z_, 1) +
+                    "  коллайдеров: " + String((int)colliders_.Size()) +
+                    (inGeom ? "  [!! В ГЕОМЕТРИИ — BACKSPACE]" : "");
+        }
+
         // Диагностика казино: ступень качества и что даст слияние статики.
         // Полезно и игроку («почему снялось кино»), и мне: видно, что лаги
         // не от геометрии, а от пост-обработки.
@@ -6916,6 +6938,34 @@ private:
             return;
         }
         
+        // BACKSPACE — аварийный «вытащи меня» из геометрии.
+        // Зачем отдельная клавиша: баг «провалился в стену» может всплыть
+        // снова (новая геометрия, новый режим), и игрок не должен ради этого
+        // перезапускать матч. Это не чит: кнопка просто вытаскивает в
+        // ближайшую свободную точку и пишет, насколько глубоко он был.
+        if (key == KEY_BACKSPACE && !inMenu_ && cameraNode_) {
+            Vector3 camPos = cameraNode_->GetPosition();
+            Vector3 feet(camPos.x_, camPos.y_ - eyeHeight_, camPos.z_);
+            const float ph = isCrouching_ ? GameConstants::PLAYER_HEIGHT_CROUCH
+                                          : GameConstants::PLAYER_HEIGHT;
+            const bool stuckLow = BlockedLite(Vector3(feet.x_, feet.y_ + 0.40f, feet.z_), 0.35f,
+                                              Collision::STATIC_MASK | Collision::BARREL_MASK);
+            const bool stuckHigh = BlockedLite(Vector3(feet.x_, feet.y_ + ph - 0.45f, feet.z_), 0.35f,
+                                               Collision::STATIC_MASK | Collision::BARREL_MASK);
+            Vector3 fallback(0.0f, GameConstants::FLOOR_Y, 0.0f);
+            if ((stuckLow || stuckHigh) && UnstuckPlayerLite(feet, 0.35f, ph, fallback)) {
+                cameraNode_->SetPosition(Vector3(feet.x_, feet.y_ + eyeHeight_, feet.z_));
+                verticalVelocity_ = 0.0f;
+                playerVelocity_ = Vector3::ZERO;
+                ShowMessage("Вытащил из геометрии. Сообщи, где это было: [F3] покажет координаты");
+                PlayUISound();
+            } else {
+                ShowMessage("Ты не в геометрии — вытаскивать нечего");
+                PlayEmptyClickSound();
+            }
+            return;
+        }
+
         if (key == KEY_R && !inMenu_ && !weapon_.isReloading_) {
             StartReload();
         }
@@ -7383,7 +7433,13 @@ private:
         grappleActive_   = true;
         grappleTime_     = 1.45f;
         grappleCooldown_ = 3.2f * powf(0.88f, (float)perkSpdLvl_);
-        grappleAnchor_   = hitPos;
+        // ЯКОРЬ ОТОДВИГАЕМ ОТ ПОВЕРХНОСТИ. Раньше крюк цеплялся ровно за
+        // точку попадания — то есть за плоскость стены. Тяга вела игрока В
+        // стену, и на входе он оказывался внутри бокса: ровно то, что игрок
+        // и получил («провалился внутрь стенки и не могу выйти»). Отступаем
+        // по нормали на 1.15 м — радиус игрока плюс запас — чтобы якорь был
+        // в воздухе перед стеной.
+        grappleAnchor_   = hitPos + hitNorm * 1.15f;
         onGround_        = false;
         airborneFromPad_ = true; // фраги на лету с крюка тоже дают аэро-бонус!
 
@@ -7643,6 +7699,75 @@ private:
         return false;
     }
 
+    // ── Коллизии игрока через Lite-реестр ────────────────────────────────
+    // Три тонкие обёртки над MoveSolve: «занято ли», «вытолкни», «спаси».
+    // Держим их в одном месте, чтобы логика мира (какие слои участвуют) не
+    // расползалась по HandleMovement.
+    bool BlockedLite(const Vector3& center, float radius, int tagMask) const {
+        for (unsigned i = 0; i < (unsigned)colliders_.Size(); ++i) {
+            const Lite::Collider& c = colliders_[i];
+            if (c.tag == Collision::REMOVED) continue;
+            if (!(tagMask & Collision::Mask(static_cast<Collision::Tag>(c.tag)))) continue;
+            const float dx = std::fabs(center.x_ - c.center.x_);
+            const float dz = std::fabs(center.z_ - c.center.z_);
+            if (c.sphere) {
+                // Сфера-коллайдер: горизонтальное расстояние + радиус.
+                const float hx = std::fmax(dx - c.half.x_, 0.0f);
+                const float hz = std::fmax(dz - c.half.x_, 0.0f);
+                if (hx * hx + hz * hz < radius * radius &&
+                    std::fabs(center.y_ - c.center.y_) < c.half.y_ + radius) return true;
+                continue;
+            }
+            if (dx > c.half.x_ + radius || dz > c.half.z_ + radius) continue;
+            if (std::fabs(center.y_ - c.center.y_) > c.half.y_ + radius) continue;
+            // Круг против прямоугольника: ближайшая точка, а не «квадрат».
+            const float qx = std::fmax(dx - c.half.x_, 0.0f);
+            const float qz = std::fmax(dz - c.half.z_, 0.0f);
+            if (qx * qx + qz * qz < radius * radius) return true;
+        }
+        return false;
+    }
+
+    // Собираем ближайшие боксы в формат MoveSolve и выталкиваем игрока.
+    // Возвращает число шагов выталкивания (0 — нечего исправлять).
+    int ResolvePlayerOverlapsLite(Vector3& feet, float radius, float height) {
+        MoveSolve::BoxT<Vector3> boxes[24];
+        int count = 0;
+        const float reach = 4.0f;   // боксы дальше не могут пересекать капсулу
+        for (unsigned i = 0; i < (unsigned)colliders_.Size() && count < 24; ++i) {
+            const Lite::Collider& c = colliders_[i];
+            if (c.tag != Collision::STATIC && c.tag != Collision::BARREL) continue;
+            if (std::fabs(c.center.x_ - feet.x_) > c.half.x_ + reach) continue;
+            if (std::fabs(c.center.z_ - feet.z_) > c.half.z_ + reach) continue;
+            MoveSolve::BoxT<Vector3> b;
+            b.center = c.center;
+            b.half = c.sphere ? Vector3(c.half.x_, c.half.y_, c.half.x_) : c.half;
+            boxes[count++] = b;
+        }
+        if (count == 0) return 0;
+        return MoveSolve::ResolveOverlaps(feet, radius, height, boxes, count);
+    }
+
+    bool UnstuckPlayerLite(Vector3& feet, float radius, float height, const Vector3& fallback) {
+        auto blocked = [this, radius](const Vector3& f, float, float h) {
+            return BlockedLite(Vector3(f.x_, f.y_ + 0.40f, f.z_), radius,
+                               Collision::STATIC_MASK | Collision::BARREL_MASK | Collision::MOVING_TARGET_MASK)
+                || BlockedLite(Vector3(f.x_, f.y_ + h - 0.45f, f.z_), radius,
+                               Collision::STATIC_MASK | Collision::BARREL_MASK | Collision::MOVING_TARGET_MASK);
+        };
+        const bool freed = MoveSolve::Unstuck(feet, radius, height, blocked, fallback, 14.0f);
+        if (freed) MoveColliderSanity();
+        return freed;
+    }
+
+    // После «телепорта» игрока зажатые клавиши и курсор не должны считать,
+    // что мир сломался: сбрасываем буферы прыжка/рывка.
+    void MoveColliderSanity() {
+        jumpBufferTimer_ = 0.0f;
+        coyoteTimer_ = 0.0f;
+        grappleActive_ = false;
+    }
+
     void HandleMovement(float dt) {
         auto* input = GetSubsystem<Input>();
 
@@ -7678,11 +7803,31 @@ private:
                 verticalVelocity_ = Max(verticalVelocity_, pull.y_);
                 if (grappleBeamNode_) grappleBeamNode_->SetEnabled(false);
             } else {
-                playerVelocity_ = Vector3(pull.x_, 0.0f, pull.z_);
-                verticalVelocity_ = pull.y_;
-                onGround_ = false;
+                const Vector3 pullVel(pull.x_, 0.0f, pull.z_);
+                // Проверяем, куда тяга приведёт на следующем кадре: если там
+                // стена — не влетаем в неё, а мягко отпускаем крюк. Без этой
+                // проверки крюк был самым быстрым способом попасть внутрь
+                // геометрии (тяга 28 м/с против шага 0.15 м у обычного бега).
+                Vector3 probe(camPos.x_ + pullVel.x_ * dt,
+                              camPos.y_ - eyeHeight_ + 0.40f,
+                              camPos.z_ + pullVel.z_ * dt);
+                const bool wouldHit = BlockedLite(probe, 0.38f, Collision::STATIC_MASK | Collision::BARREL_MASK);
+                if (wouldHit) {
+                    grappleActive_ = false;
+                    if (grappleBeamNode_) grappleBeamNode_->SetEnabled(false);
+                    playerVelocity_ = Vector3::ZERO;
+                    verticalVelocity_ = Max(verticalVelocity_, 1.5f);
+                    ShowMessage("Крюк отпущен: на пути стена");
+                } else {
+                    playerVelocity_ = pullVel;
+                    verticalVelocity_ = pull.y_;
+                    onGround_ = false;
+                }
             }
         } else if (dashTimer_ > 0.0f) {
+            // 20.5 м/с при dt=0.02 — это 0.41 м за кадр при радиусе 0.35:
+            // именно поэтому ниже движение идёт через Sweep, а не «сдвиг на
+            // вектор»: иначе рывок проскакивал сквозь тонкие стойки.
             playerVelocity_ = dashDir_ * (20.5f * (1.0f + 0.08f * (float)perkSpdLvl_));
         } else {
             float speed = GameConstants::PLAYER_SPEED * (1.0f + 0.08f * (float)perkSpdLvl_);
@@ -7718,21 +7863,67 @@ private:
             PlayJumpSound();
         }
 
-        Vector3 newPos = feetPos + playerVelocity_ * dt;
-
+        // ── Горизонтальное движение с разрешением коллизий ────────────────
+        // Раньше здесь стояли четыре горизонтальных луча из точки на высоте
+        // 0.4 м. У этого подхода три дырки, и все три игрок уже находил:
+        //
+        //  * попав ВНУТРЬ бокса, лучи выталкивают в противоположные стороны и
+        //    в сумме дают ноль — игрок остаётся в стене навсегда (ровно то,
+        //    что случилось после прыжка с батута: он подбрасывает на 14.6 м/с,
+        //    игрок влетает в стену сверху, а лучи на высоте 0.4 м этого не
+        //    видят и выталкивать не могут);
+        //  * на 14.6 м/с при кадре 0.1 с смещение 1.46 м — проверка только
+        //    конечной точки пропускает игрока сквозь стену;
+        //  * в углу две стены гасят друг друга, и игрок «залипает».
+        //
+        // Теперь: капсула против боксов, выталкивание по кратчайшей оси,
+        // sweep по всему пути (шаг не больше 0.15 м) и скольжение вдоль стены.
         const float radius = 0.35f;
-        Vector3 testFeet(newPos.x_, feetPos.y_ + 0.4f, newPos.z_);
-        const Vector3 dirs[4] = { Vector3(1,0,0), Vector3(-1,0,0), Vector3(0,0,1), Vector3(0,0,-1) };
-        Vector3 push = Vector3::ZERO;
-        for (int i = 0; i < 4; ++i) {
-            float dist; Vector3 hitPoint;
-            if (RaycastLite(testFeet, dirs[i], radius + 0.15f, Collision::STATIC_MASK | Collision::BARREL_MASK | Collision::MOVING_TARGET_MASK, dist, hitPoint)
-                && dist > 0.0f && dist < radius + 0.15f) {
-                float penetration = (radius + 0.15f) - dist;
-                push -= dirs[i] * penetration;
+        const float playerH = isCrouching_ ? GameConstants::PLAYER_HEIGHT_CROUCH
+                                           : GameConstants::PLAYER_HEIGHT;
+
+        auto blockedAt = [this, radius](const Vector3& feet, float h) {
+            // Нижняя сфера — на уровне середины голени: так игрок не
+            // «наезжает» на бордюр, но и не залезает на стену.
+            const Vector3 low(feet.x_, feet.y_ + 0.40f, feet.z_);
+            const Vector3 high(feet.x_, feet.y_ + h - 0.45f, feet.z_);
+            return BlockedLite(low, radius, Collision::STATIC_MASK | Collision::BARREL_MASK | Collision::MOVING_TARGET_MASK)
+                || BlockedLite(high, radius, Collision::STATIC_MASK | Collision::BARREL_MASK | Collision::MOVING_TARGET_MASK);
+        };
+
+        Vector3 newPos = feetPos;
+        {
+            // Сначала выталкиваем, если игрок УЖЕ внутри геометрии (спавн,
+            // телепорт, батут, лаг). Без этого следующий шаг начинается из
+            // стены, и ни один sweep не поможет.
+            Vector3 cur = feetPos;
+            if (blockedAt(cur, playerH)) {
+                // Собираем боксы вокруг игрока и решаем «в лоб».
+                lastStuckFrames_++;
+                const int resolved = ResolvePlayerOverlapsLite(cur, radius, playerH);
+                if (resolved == 0) {
+                    // Даже по кратчайшей оси выхода нет (угол/замурован).
+                    Vector3 fallback(0.0f, GameConstants::FLOOR_Y, 0.0f);
+                    if (UnstuckPlayerLite(cur, radius, playerH, fallback)) {
+                        verticalVelocity_ = 0.0f;
+                        ShowMessage("Вытащил из геометрии — не должен был здесь оказаться");
+                    }
+                }
+            } else {
+                lastStuckFrames_ = 0;
             }
+
+            const Vector3 delta(playerVelocity_.x_ * dt, 0.0f, playerVelocity_.z_ * dt);
+            auto blockedFn = [&](const Vector3& feet, float rr, float h) { (void)rr; return blockedAt(feet, h); };
+            const MoveSolve::MoveResult mv = MoveSolve::Sweep(cur, delta, radius, playerH, blockedFn, 0.15f);
+            if (mv.blockedFull && !mv.slid) {
+                // Полный упор: гасим горизонтальную скорость, иначе игрок
+                // «накапливает» её в стену и на следующем кадре дёргается.
+                playerVelocity_.x_ = 0.0f;
+                playerVelocity_.z_ = 0.0f;
+            }
+            newPos = cur;
         }
-        newPos += push;
 
         float arenaSize = GameConstants::ARENA_SIZE * GameConstants::TILE_SIZE / 2.0f;
         newPos.x_ = Clamp(newPos.x_, -arenaSize + 2.0f, arenaSize - 2.0f);
