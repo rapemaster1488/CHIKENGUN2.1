@@ -139,6 +139,17 @@ def main():
     check('casinoRenderPath_->SetEnabled("BloomHDR", false)' in src,
           "и при этом bloom казино по-прежнему выключен")
 
+    print("== 5c. Контактные тени не ломают пост-обработку ==")
+    # Пятно под столом — это ГЕОМЕТРИЯ, а не пост-проход. Важно, чтобы оно не
+    # притащило за собой блум: место, где живёт тень, — самое соблазнительное
+    # для «а давайте включим мягкое свечение».
+    check("AddShadowBlob" in src, "пятна контактных теней есть")
+    check('EmitShadowBlobs(casinoScene_.Get(), spot, "CasinoContactShadows")' in src,
+          "в казино пятна выгружаются в сцену зала")
+    check("DiffVColUnlitAlpha.xml" in src, "тень без освещения (unlit) и с вершинной альфой")
+    check('casinoRenderPath_->SetEnabled("BloomHDR", false)' in src,
+          "и при этом bloom остаётся выключенным")
+
     print("== 6. Анизотропия: бесплатная резкость в перспективе ==")
     # На наклонном сукне и полу 1x-фильтрация мылит текстуру уже в 2 м.
     check("SetDefaultTextureAnisotropy" in src, "анизотропия применяется")

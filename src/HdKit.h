@@ -32,6 +32,9 @@ struct Vertex {
     float nx, ny, nz;
     float u, v;
     float tx, ty, tz, tw;
+    // Вершинный цвет. По умолчанию белый непрозрачный — существующая
+    // геометрия от его появления не меняется ни на пиксель.
+    float cr = 1.0f, cg = 1.0f, cb = 1.0f, ca = 1.0f;
 };
 
 struct Mesh {
@@ -111,6 +114,59 @@ inline void AddTriAuto(Mesh& m, const float p0[3], const float p1[3], const floa
     push(p0, u0, v0);
     if (swap) { push(p2, u2, v2); push(p1, u1, v1); }
     else      { push(p1, u1, v1); push(p2, u2, v2); }
+}
+
+// Треугольник по трём точкам (нормаль и тангент задаются). Удобно для
+// «штучных» плоскостей — пятен, наклеек, силуэтов, где UV не важен.
+// Тот же треугольник, но с вершинным цветом на каждую вершину. Нужен там,
+// где нужен градиент внутри геометрии (мягкие пятна контактных теней):
+// один меш с плавной альфой вместо стопки полупрозрачных наложений.
+inline void AddTriC(Mesh& m, float x0, float y0, float z0,
+                    float x1, float y1, float z1,
+                    float x2, float y2, float z2,
+                    float cr0, float cg0, float cb0, float ca0,
+                    float cr1, float cg1, float cb1, float ca1,
+                    float cr2, float cg2, float cb2, float ca2,
+                    float nx, float ny, float nz) {
+    const float p0[3] = { x0, y0, z0 };
+    const float p1[3] = { x1, y1, z1 };
+    const float p2[3] = { x2, y2, z2 };
+    const float col[3][4] = { {cr0, cg0, cb0, ca0}, {cr1, cg1, cb1, ca1}, {cr2, cg2, cb2, ca2} };
+    const float n[3] = { nx, ny, nz };
+    // Обмотка — как в AddTriAuto, но с сохранением цвета каждой вершины.
+    const float ax = p1[0] - p0[0], ay = p1[1] - p0[1], az = p1[2] - p0[2];
+    const float bx = p2[0] - p0[0], by = p2[1] - p0[1], bz = p2[2] - p0[2];
+    const float cx = ay * bz - az * by, cy = az * bx - ax * bz, cz = ax * by - ay * bx;
+    const bool swap = (cx * n[0] + cy * n[1] + cz * n[2]) < 0.0f;
+    const int order[3] = { 0, swap ? 2 : 1, swap ? 1 : 2 };
+    for (int k = 0; k < 3; ++k) {
+        const int idx = order[k];
+        Vertex vt;
+        vt.x = p0[0]; vt.y = p0[1]; vt.z = p0[2];
+        if (idx == 1) { vt.x = p1[0]; vt.y = p1[1]; vt.z = p1[2]; }
+        if (idx == 2) { vt.x = p2[0]; vt.y = p2[1]; vt.z = p2[2]; }
+        vt.nx = n[0]; vt.ny = n[1]; vt.nz = n[2];
+        vt.u = 0.0f; vt.v = 0.0f;
+        vt.tx = 1.0f; vt.ty = 0.0f; vt.tz = 0.0f; vt.tw = 1.0f;
+        vt.cr = col[idx][0]; vt.cg = col[idx][1]; vt.cb = col[idx][2]; vt.ca = col[idx][3];
+        m.verts.push_back(vt);
+    }
+}
+
+// Тот же треугольник, но с вершинным цветом. Нужен там, где нужен градиент
+// внутри геометрии (мягкие пятна контактных теней): один меш с плавной
+// альфой вместо стопки полупрозрачных наложений.
+inline void AddTri(Mesh& m, float x0, float y0, float z0,
+                   float x1, float y1, float z1,
+                   float x2, float y2, float z2,
+                   float nx, float ny, float nz,
+                   float tx = 1.0f, float ty = 0.0f, float tz = 0.0f) {
+    const float p0[3] = { x0, y0, z0 };
+    const float p1[3] = { x1, y1, z1 };
+    const float p2[3] = { x2, y2, z2 };
+    const float n[3] = { nx, ny, nz };
+    const float t[3] = { tx, ty, tz };
+    AddTriAuto(m, p0, p1, p2, n, 0.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1.0f, t);
 }
 
 // Прямоугольный блок с центром в (cx,cy,cz), габаритами (sx,sy,sz), поворотом

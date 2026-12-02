@@ -168,6 +168,36 @@ int main() {
         checkWinding(cham, "фаска без вывернутых граней");
     }
 
+    std::printf("== 5b. Вершинный цвет: градиент альфы и обмотка ==\n");
+    {
+        Hd::Mesh m;
+        // Пятно контактной тени: альфа 0.6 в ядре -> 0 у края.
+        Hd::AddTriC(m, 0.0f, 0.0f, 0.0f, 0.5f, 0.0f, 0.0f, 0.0f, 0.0f, 0.5f,
+                    1, 1, 1, 0.6f, 1, 1, 1, 0.3f, 1, 1, 1, 0.0f, 0.0f, 1.0f, 0.0f);
+        check(m.Count() == 3, "треугольник с цветом добавляется целиком");
+        float maxA = 0.0f, minA = 1.0f;
+        double sumA = 0.0;
+        for (const auto& v : m.verts) { maxA = std::fmax(maxA, v.ca); minA = std::fmin(minA, v.ca); sumA += v.ca; }
+        check(std::fabs(maxA - 0.6f) < 1e-4f && std::fabs(minA) < 1e-4f, "альфа сохраняется у каждой вершины");
+        check(std::fabs(sumA - 0.9f) < 1e-3f, "градиент не усреднился в одно значение");
+        // Обмотка: нормаль вверх, значит порядок вершин должен смотреть вверх.
+        const auto& a = m.verts[0]; const auto& b = m.verts[1]; const auto& c = m.verts[2];
+        float area = 0.0f, nx = 0.0f, ny = 0.0f, nz = 0.0f;
+        triGeom(a, b, c, area, nx, ny, nz);
+        check(nx * a.nx + ny * a.ny + nz * a.nz > 0.0f, "цветной треугольник обмотан по нормали");
+        check(std::fabs(ny) > 0.0f, "пятно лежит плоскостью (нормаль вверх)");
+
+        // Вершинный цвет по умолчанию — белый непрозрачный: старая геометрия
+        // не должна потемнеть от появления этого поля.
+        Hd::Mesh plain;
+        Hd::AddBox(plain, 0, 0, 0, 1, 1, 1, 0.0f, 1.0f);
+        bool white = true;
+        for (const auto& v : plain.verts) {
+            if (v.cr != 1.0f || v.cg != 1.0f || v.cb != 1.0f || v.ca != 1.0f) white = false;
+        }
+        check(white, "новое поле цвета не меняет старую геометрию");
+    }
+
     std::printf("== 6. Пустые и вырожденные входы ==\n");
     {
         Hd::Mesh empty;
