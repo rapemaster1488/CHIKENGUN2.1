@@ -68,25 +68,32 @@ while [ "$#" -gt 0 ]; do
             shift
             ;;
         -j|--jobs)
+            # Не валим запуск из-за опечатки в количестве потоков: сборка сама
+            # выберет разумное число, а предупреждение останется в выводе.
             if [[ ! "${2:-}" =~ ^[1-9][0-9]*$ ]]; then
-                echo "ОШИБКА: $1 требует положительное число потоков." >&2
-                exit 2
+                echo "ВНИМАНИЕ: $1 требует положительное число потоков; флаг пропущен." >&2
+                shift
+            else
+                BUILD_ARGS+=("$1" "$2")
+                shift 2
             fi
-            BUILD_ARGS+=("$1" "$2")
-            shift 2
             ;;
         -j?*|--jobs=*)
             JOBS_VALUE="${1#-j}"
             if [[ "$1" == --jobs=* ]]; then JOBS_VALUE="${1#--jobs=}"; fi
             if [[ ! "$JOBS_VALUE" =~ ^[1-9][0-9]*$ ]]; then
-                echo "ОШИБКА: $1 требует положительное число потоков." >&2
-                exit 2
+                echo "ВНИМАНИЕ: $1 требует положительное число потоков; флаг пропущен." >&2
+                shift
+            else
+                BUILD_ARGS+=("$1")
+                shift
             fi
-            BUILD_ARGS+=("$1")
-            shift
             ;;
         -h|--help)
-            sed -n '2,15p' "$0" | sed 's/^# \?//'
+            # Печатаем весь блок флагов из шапки (от строки 2 до строки-разделителя),
+            # а не жёсткий sed-диапазон, который обрезал справку после правок.
+            awk 'NR > 1 && /^# =+$/ && NR > 3 { exit } NR > 1 { print }' "$0" \
+                | sed 's/^# \?//'
             exit 0
             ;;
         *)
@@ -160,7 +167,48 @@ fi
 
 if [ "$NEED_BUILD" -eq 1 ]; then
     echo "[CHIKENGUN 2.5] Сборка / обновление нативного клиента..."
-    "$ROOT/build.sh" ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"}
+
+    # Pre-flight: битый build.sh (конфликт merge, CRLF, опечатка) иначе падает
+    # одной невнятной строкой. Проверяем заранее и объясняем, что делать.
+    if [ ! -f "$ROOT/build.sh" ]; then
+        echo "ОШИБКА: $ROOT/build.sh отсутствует — восстановите его из репозитория:" >&2
+        echo "        git checkout origin/main -- build.sh" >&2
+        exit 1
+    fi
+    if build_sh_err="$(bash -n "$ROOT/build.sh" 2>&1)"; then
+        :
+    else
+        build_sh_line="$(printf '%s' "$build_sh_err" | sed -n 's/.*line \([0-9][0-9]*\).*/\1/p' | head -1)"
+        {
+            echo "ОШИБКА: build.sh повреждён и не разбирается bash:"
+            echo "        $build_sh_err"
+            [ -n "$build_sh_line" ] && echo "        строка $build_sh_line: $(sed -n "${build_sh_line}p" "$ROOT/build.sh" | cut -c1-120)"
+            echo "        Частые причины: незакрытый merge-конфликт (маркеры <<<<<<<),"
+            echo "        переводы строк CRLF после копирования через Windows/VS Code."
+            echo "        Диагностика: ./tools/doctor.sh"
+            echo "        Исправление: git fetch origin && git checkout origin/main -- build.sh"
+        } >&2
+        exit 1
+    fi
+
+    BUILD_LOG="$ROOT/build.log"
+    mkdir -p "$ROOT/build"
+    # build.sh пишет прогресс в stderr, поэтому журнал — это весь вывод целиком.
+    # set -e не должен прервать запуск до того, как мы покажем хвост журнала,
+    # поэтому код возврата снимаем через `|| build_rc=$?` (а не через `if ! ...`).
+    build_rc=0
+    "$ROOT/build.sh" ${BUILD_ARGS[@]+"${BUILD_ARGS[@]}"} >"$BUILD_LOG" 2>&1 || build_rc=$?
+    if [ "$build_rc" -ne 0 ]; then
+        {
+            echo "ОШИБКА: сборка завершилась с кодом $build_rc. Полный журнал: $BUILD_LOG"
+            echo "        Последние строки:"
+            tail -n 40 "$BUILD_LOG" | sed 's/^/        | /'
+            echo "        Подсказка: ./tools/doctor.sh; для полной трассировки — bash -x ./build.sh"
+        } >&2
+        exit "$build_rc"
+    fi
+    # Сборка долгая, поэтому успешный лог не прячем, а оставляем файл для разбора.
+    echo "[CHIKENGUN 2.5] Сборка завершена успешно (журнал: $BUILD_LOG)"
     TARGET_BIN="$ROOT/build/MyShooter${EXE_EXT}"
 fi
 
