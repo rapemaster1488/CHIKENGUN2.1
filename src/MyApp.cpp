@@ -220,6 +220,14 @@ inline bool RenderPathHasTag(const RenderPath* rp, const String& tag) {
 // Константы и настройки игры
 // ============================================================================
 
+// Версия клиента: одна точка правды для заголовка окна, лога и экрана «О игре».
+// Держим в согласии с project(... VERSION ...) в CMakeLists.txt — это проверяет
+// tests/test_core.cpp, чтобы релиз нельзя было собрать с чужим номером.
+#ifndef CHIKENGUN_VERSION
+#define CHIKENGUN_VERSION "2.5.6"
+#endif
+#define CHIKENGUN_VERSION_STR CHIKENGUN_VERSION
+
 namespace GameConstants {
     // Настройки игрока
     constexpr float PLAYER_HEIGHT = 1.7f;         // стоя
@@ -246,6 +254,9 @@ namespace GameConstants {
     constexpr float LAND_DUCK_RECOVERY = 7.0f;    // скорость восстановления после просадки
     constexpr float FALL_CAM_TILT = 3.0f;         // лёгкий наклон камеры при падении (град/сек скорости)
     constexpr float CAMERA_SHAKE_DECAY = 6.0f;    // затухание тряски от взрывов
+    // Интервал отложенной записи settings.ini: чаще незачем, реже — риск
+    // потерять прогресс при аварийном завершении.
+    constexpr float SETTINGS_FLUSH_INTERVAL = 5.0f;
 
     // Тени солнца (4 каскада). Каскады/наклон/отступ заданы ОДИН раз, чтобы
     // CreateLighting() и ApplyGraphicsSettings() не расходились.
@@ -743,6 +754,14 @@ private:
     int   gpuTier_ = Perf::TIER_UNKNOWN;
     String gpuRendererName_;                 // сырая строка GL_RENDERER для F3
     bool  settingsFileHasGfx_ = false;       // в settings.ini была секция graphics
+    // ── Долговечность прогресса и диагностика (см. docs/AUDIT-PRODUCT-2026-12-03.md) ──
+    // Запись настроек на каждое мелкое событие (F8, достижение, покупка) давала
+    // рывок кадров; вместо этого копим пометку и пишем раз в 5 секунд и при выходе.
+    bool  settingsDirty_ = false;
+    float settingsFlushTimer_ = 0.0f;
+    bool  settingsFlushedOnExit_ = false;   // Stop() уже сохранил — повторно не пишем
+    bool  settingsRecovered_ = false;       // битый settings.ini отложен в сторону при старте
+    String recoveredSettingsPath_;
     int gfxResIdx_ = 0;             // 0=АВТО(МОНИТОР) 1=3840x2160(4K) 2=2560x1440(2K) 3=1920x1080 4=1280x720
     int gfxDisplayMode_ = 0;        // 0=ОКНО 1=БЕЗ РАМКИ 2=ПОЛНЫЙ ЭКРАН
     int gfxMonitorIdx_ = 0;         // выбранный монитор (для систем с 2+ мониторами)
@@ -1671,7 +1690,27 @@ public:
             engineParameters_[EP_RESOURCE_PREFIX_PATHS] = prefixes;
         }
 
-        engineParameters_[EP_WINDOW_TITLE] = "CHIKENGUN 2.5 — ПЕРО СУДЬБЫ (4K ULTRA)";
+        // Лог-файл рядом с настройками: без него «игра не запустилась» невозможно
+        // разобрать — на двойном клике по иконке stderr никто не видит.
+        // Путь вычисляем здесь (FileSystem ещё доступен), а движок пишет сам.
+        if (!engineParameters_.Contains(EP_LOG_NAME)) {
+            if (auto* fsLog = GetSubsystem<FileSystem>()) {
+                String logDir = fsLog->GetAppPreferencesDir("CHIKENGUN", "CHIKENGUN2.1");
+                if (!logDir.Empty()) {
+                    if (!fsLog->DirExists(logDir)) fsLog->CreateDir(logDir);
+                    engineParameters_[EP_LOG_NAME] = AddTrailingSlash(logDir) + "chikengun.log";
+                }
+            }
+            if (!engineParameters_.Contains(EP_LOG_NAME))
+                engineParameters_[EP_LOG_NAME] = "chikengun.log";
+        }
+        if (!engineParameters_.Contains(EP_LOG_LEVEL)) engineParameters_[EP_LOG_LEVEL] = LOG_INFO;
+
+        // Иконка окна: без неё на панели задач висит стандартная иконка Urho3D.
+        engineParameters_[EP_WINDOW_ICON] = "Textures/SplashGlow.png";
+        // Версия видна и в заголовке окна, и в логе: по скриншоту понятно, чья сборка.
+        engineParameters_[EP_WINDOW_TITLE] =
+            String("CHIKENGUN ") + CHIKENGUN_VERSION + " — ПЕРО СУДЬБЫ (4K ULTRA)";
         // Отключаем EP_HIGH_DPI и resizable для borderless/fullscreen: на системах
         // с 2+ мониторами разного масштаба HighDPI+resizable рвёт геометрию окна и ломает мышь.
         engineParameters_[EP_HIGH_DPI] = false;
@@ -1788,6 +1827,8 @@ public:
         // Инициализация случайных чисел
         casinoRng_.Seed(Casino::EntropySeed());
         g_gameRng.Seed(Casino::EntropySeed());
+
+        LogStartupEnvironment();
 
         // Фикс "Failed to add resource path 'Data'/'CoreData'".
         // Application уже добавил абсолютный путь Data/ (от exeDir или cwd).
@@ -2027,11 +2068,30 @@ private:
         }
     }
 
-    void Stop() override {
-        // Сохраняем прогресс даже при обычном закрытии окна, а не только
-        // после GAME OVER/изменения меню. SaveSettingsFile() сам выбирает
-        // пользовательскую директорию и atomic fallback.
+    // Единственная точка «поставить пометку, что состояние изменилось».
+    // Пишем не сразу: запись = XMLFile + инвентарь + temp + rename, и делать её
+    // на каждую покупку/достижение/F8 означало рывок кадра.
+    void MarkSettingsDirty() { settingsDirty_ = true; }
+
+    // Периодический flush из HandleUpdate: не чаще раза в settingsFlushInterval_.
+    void FlushSettingsIfNeeded(float timeStep, bool force = false) {
+        if (!settingsDirty_) return;
+        settingsFlushTimer_ += timeStep;
+        if (!force && settingsFlushTimer_ < GameConstants::SETTINGS_FLUSH_INTERVAL) return;
+        settingsFlushTimer_ = 0.0f;
+        settingsDirty_ = false;
         SaveSettingsFile();
+    }
+
+    void Stop() override {
+        // Прогресс сохраняется и при обычном закрытии окна (крестик WM),
+        // а не только после GAME OVER/изменения меню. Пишем здесь напрямую:
+        // Update() к этому моменту уже не вызывается, откладывать некуда.
+        if (!settingsFlushedOnExit_) {
+            settingsFlushedOnExit_ = true;
+            settingsDirty_ = false;
+            SaveSettingsFile();
+        }
         if (musicSource_) musicSource_->Stop();
         Application::Stop();
     }
@@ -3844,7 +3904,7 @@ private:
         SyncPbrLightScale();
         PlayUISound();
         ShowMessage(String("Атмосфера 4K [F8]: ") + kAtmNames[atmosphereIdx_]);
-        SaveSettingsFile();
+        MarkSettingsDirty();
     }
 
     // Единая настройка теней солнца. Вызывается из CreateLighting() и при смене
@@ -5051,7 +5111,7 @@ private:
         achievementsMask_ |= (1 << bitIdx);
         player_.score_ += 250;
         credits_ += 50;
-        SaveSettingsFile();
+        MarkSettingsDirty();
         UpdateScoreDisplay();
         PushKillFeed("◆ ДОСТИЖЕНИЕ: " + title);
         if (soundSource_ && achievementSound_) {
@@ -6161,7 +6221,7 @@ private:
         if (WindowMonitor::Query(display) && display.count > 1) {
             if (display.current >= 0 && display.current != gfxMonitorIdx_) {
                 gfxMonitorIdx_ = display.current;
-                SaveSettingsFile();
+                MarkSettingsDirty();
             }
         }
     }
@@ -6201,6 +6261,21 @@ private:
         SubscribeToEvent(E_MOUSEBUTTONUP, URHO3D_HANDLER(MyApp, HandleMouseButtonUp));
         SubscribeToEvent(E_INPUTFOCUS, URHO3D_HANDLER(MyApp, HandleInputFocus));
         SubscribeToEvent(E_SCREENMODE, URHO3D_HANDLER(MyApp, HandleScreenMode));
+        // Крестик окна / Alt+F4: сохраняем прогресс ДО выхода, а не только в Stop().
+        SubscribeToEvent(E_EXITREQUESTED, URHO3D_HANDLER(MyApp, HandleExitRequested));
+    }
+
+    // Закрытие окна. Stop() сохранит ещё раз, но он может не успеть, если процесс
+    // завершится жёстко (полный экран + WM). Здесь запись гарантирована, пока
+    // приложение живо, и в лог попадает понятная причина выхода.
+    void HandleExitRequested(StringHash eventType, VariantMap& eventData) {
+        (void)eventType; (void)eventData;
+        if (!settingsFlushedOnExit_) {
+            settingsFlushedOnExit_ = true;
+            settingsDirty_ = false;
+            SaveSettingsFile();
+            Log::WriteRaw("[CHIKENGUN] выход по запросу окна — прогресс сохранён\n");
+        }
     }
 
     // =========================================================================
@@ -6214,6 +6289,10 @@ private:
         float dt = eventData[P_TIMESTEP].GetFloat();
         if (dt > 0.1f) dt = 0.1f;
         timeAcc_ += dt;
+
+        // Отложенная запись прогресса: пометки ставит игровой код, файл пишем
+        // пачкой, а не в момент покупки/достижения.
+        FlushSettingsIfNeeded(dt);
 
         // Пошаговая 4K-загрузка игры с живой отрисовкой прогресс-бара на GPU
         if (loadingScreenActive_) {
@@ -6638,7 +6717,7 @@ private:
         if (key == KEY_F7) {
             adaptiveQuality_ = !adaptiveQuality_;
             if (adaptiveQuality_) adaptiveTier_ = 0;
-            SaveSettingsFile();
+            MarkSettingsDirty();
             PlayUISound();
             ShowMessage(adaptiveQuality_ ? "Адаптивное качество [F7]: ВКЛ (авто-подстройка под FPS)"
                                          : "Адаптивное качество [F7]: ВЫКЛ (фиксированные настройки)");
@@ -6668,7 +6747,7 @@ private:
             gfxQualityIdx_ = (gfxQualityIdx_ + 1) % 4;
             ApplyQualityPresetDefaults();
             ApplyGraphicsSettings();
-            SaveSettingsFile();
+            MarkSettingsDirty();
             PlayUISound();
             ShowMessage(String("Пресет графики [F9]: ") + qNames[gfxQualityIdx_]);
             return;
@@ -6706,7 +6785,7 @@ private:
             gfxWindowStripe_ = -1;   // нормальный мультимонитор — половин нет
             gfxMonitorIdx_ = MonitorLayout::CycleMonitor(gfxMonitorIdx_, count, 1);
             ApplyDisplayMode();
-            SaveSettingsFile();
+            MarkSettingsDirty();
             PlayUISound();
             ShowMessage(count > 1
                 ? String("Монитор [F10]: ") + String(gfxMonitorIdx_ + 1) + "/" + String(count)
@@ -6721,7 +6800,7 @@ private:
             if (gfxDisplayMode_ == 2) gfxDisplayMode_ = 0;
             else gfxDisplayMode_ = (gfxDisplayMode_ == 0) ? 1 : 0;
             ApplyDisplayMode();
-            SaveSettingsFile();
+            MarkSettingsDirty();
             PlayUISound();
             ShowMessage(gfxDisplayMode_ == 1
                         ? "Режим экрана [F11]: БЕЗ РАМКИ на выбранном мониторе"
@@ -9695,7 +9774,7 @@ private:
         AddCameraShake(0.5f);
         if (player_.score_ > highScore_) {
             highScore_ = player_.score_;
-            SaveSettingsFile();
+            MarkSettingsDirty();
         }
         lastGameOverStats_ =
             String("СЧЁТ: ") + String(player_.score_) + "   |   ВОЛНА: " + String(waveNum_) + "\n" +
@@ -9785,7 +9864,7 @@ private:
         skinShopOpen_ = false;
         skinShop_->Show(false);
         ApplyEquippedSkin();
-        SaveSettingsFile();
+        MarkSettingsDirty();
         SyncMouseLock();
         PlayUISound();
     }
@@ -9984,14 +10063,73 @@ private:
         return fs ? (fs->GetProgramDir() + "settings.ini") : String("settings.ini");
     }
 
+    String SettingsDir() const {
+        auto* fs = GetSubsystem<FileSystem>();
+        if (!fs) return String(".");
+        // Не пишем рядом с бинарником: /usr/bin и Program Files часто read-only.
+        String dir = fs->GetAppPreferencesDir("CHIKENGUN", "CHIKENGUN2.1");
+        return dir.Empty() ? String(".") : dir;
+    }
+
     String SettingsPath() const {
         auto* fs = GetSubsystem<FileSystem>();
         if (!fs) return String("settings.ini");
-        // Не пишем рядом с бинарником: /usr/bin и Program Files часто read-only.
         // Старый путь остаётся в LegacySettingsPath() для бесшовной миграции.
         String dir = fs->GetAppPreferencesDir("CHIKENGUN", "CHIKENGUN2.1");
         if (dir.Empty()) return LegacySettingsPath();
         return AddTrailingSlash(dir) + "settings.ini";
+    }
+
+    // Повреждённый settings.ini переименовываем рядом (settings.ini.bad-<время>).
+    // Игрок не теряет файл (можно прислать разработчику), но и не упирается в него
+    // на каждом запуске: дальше игра стартует с дефолтов и пишет их заново.
+    void QuarantineBrokenSettings(const String& path) {
+        auto* fs = GetSubsystem<FileSystem>();
+        if (!fs || path.Empty() || !fs->FileExists(path)) return;
+        const char* stamp = "bad";
+        char buffer[32] = {};
+        const time_t now = time(nullptr);
+        if (now != (time_t)-1 && std::strftime(buffer, sizeof(buffer), "%Y%m%d-%H%M%S", std::localtime(&now)))
+            stamp = buffer;
+        const String quarantined = path + "." + stamp;
+        if (fs->Rename(path, quarantined)) {
+            settingsRecovered_ = true;
+            recoveredSettingsPath_ = quarantined;
+            Log::WriteRaw(String("[CHIKENGUN] settings.ini повреждён, отложен в ") + quarantined +
+                          " — старт с настройками по умолчанию\n");
+        }
+    }
+
+    // Одна строка окружения в лог: по ней разбираются «не запускается» и просадки
+    // без просьб прислать DxDiag. Пишется уже после поднятия Graphics.
+    void LogStartupEnvironment() {
+        auto* gfx = GetSubsystem<Graphics>();
+        auto* fs  = GetSubsystem<FileSystem>();
+        Log::WriteRaw(String("[CHIKENGUN] версия ") + CHIKENGUN_VERSION_STR + "\n");
+        Log::WriteRaw(String("[CHIKENGUN] настройки: ")
+                      + (fs ? SettingsPath() : String("(нет FileSystem)")) + "\n");
+        Log::WriteRaw(String("[CHIKENGUN] лог: ")
+                      + (fs ? AddTrailingSlash(SettingsDir()) + "chikengun.log" : String("(stderr)")) + "\n");
+        if (!gfx) {
+            Log::WriteRaw("[CHIKENGUN] Graphics недоступен — окно не создано\n");
+            return;
+        }
+        Log::WriteRaw(String("[CHIKENGUN] окно: ") + String(gfx->GetWidth()) + "x" + String(gfx->GetHeight())
+                      + (gfx->GetFullscreen() ? " полный экран" : " оконный")
+                      + ", мониторов: " + String(gfx->GetMonitorCount()) + "\n");
+        // glGetString доступен только при живом GL-контексте, то есть уже после
+        // создания окна — здесь это безопасно (в отличие от конструктора).
+        const String renderer = QueryRendererName();
+        Log::WriteRaw(String("[CHIKENGUN] GPU: ") + (renderer.Empty() ? String("(нет строки GL)") : renderer) + "\n");
+        Log::WriteRaw(String("[CHIKENGUN] пресет: качество ") + String(gfxQualityIdx_)
+                      + ", разрешение " + String(gfxResIdx_)
+                      + ", MSAA " + String(gfxMsaaIdx_)
+                      + ", SSAO " + (gfxSsao_ ? "вкл" : "выкл")
+                      + ", адаптивное качество " + (adaptiveQuality_ ? "вкл" : "выкл") + "\n");
+        Log::WriteRaw(String("[CHIKENGUN] звук: ") + (disableStartupAudio_ ? "выключен (нет устройства)\n" : "включён\n"));
+        if (settingsRecovered_)
+            Log::WriteRaw(String("[CHIKENGUN] ВНИМАНИЕ: settings.ini был повреждён и отложен в ")
+                          + recoveredSettingsPath_ + ", игра стартовала с настройками по умолчанию\n");
     }
 
     void LoadSettingsFile() {
@@ -10010,12 +10148,25 @@ private:
         if (!xml->LoadFile(path)) {
             // Битый пользовательский файл не должен скрывать рабочий legacy-конфиг.
             const String legacyPath = LegacySettingsPath();
-            if (path == legacyPath || !fs->FileExists(legacyPath) || !xml->LoadFile(legacyPath)) return;
+            if (path == legacyPath || !fs->FileExists(legacyPath) || !xml->LoadFile(legacyPath)) {
+                // Ни один файл не читается: старый settings.ini остаётся на месте и
+                // будет ломать каждый следующий запуск. Откладываем его в сторону,
+                // чтобы игрок не остался с «вечными» дефолтами без объяснения.
+                QuarantineBrokenSettings(path);
+                return;
+            }
+            // Пользовательский файл битый, но legacy-копия рабочая: откладываем первый
+            // и продолжаем на втором, иначе каждая правка снова упрётся в мусор.
+            if (path != legacyPath) QuarantineBrokenSettings(path);
             path = legacyPath;
             migrateLegacy = path != preferredPath;
         }
         XMLElement rootEl = xml->GetRoot();
-        if (!rootEl) return;
+        if (!rootEl) {
+            // Файл разобрался, но корня нет — это тоже повреждение.
+            QuarantineBrokenSettings(path);
+            return;
+        }
 
         XMLElement gfx = rootEl.GetChild("graphics");
         if (!gfx) gfx = rootEl;
@@ -10746,7 +10897,7 @@ private:
             UpdateSettingsDisplay();
         } else {
             if (settingsPanel_) settingsPanel_->SetVisible(false);
-            SaveSettingsFile();
+            MarkSettingsDirty();
             PlayUISound();
         }
         SyncMouseLock();
@@ -11137,7 +11288,7 @@ private:
         casinoBalance_ = Economy::Credit(casinoBalance_, amount);
         econDailyDay_ = today;
         econDailyStreak_ = streak;
-        SaveSettingsFile();
+        MarkSettingsDirty();
         ShowMessage("Ежедневный бонус +" + String(amount) + " ¤  •  серия " + String(streak) + " дн.");
     }
 
@@ -11168,7 +11319,7 @@ private:
         }
         casinoBalance_ = Economy::Credit(casinoBalance_, amount);
         econRescueDay_ = today;
-        SaveSettingsFile();
+        MarkSettingsDirty();
         return true;
     }
 
@@ -12685,7 +12836,7 @@ private:
         casinoResultFlash_ = 2.6f;
         CasinoOutcome(blackjackBet_, payout, Casino::IsBlackjack(blackjackPlayer_, blackjackP_));
         PlayCasinoSound(payout > blackjackBet_ ? casinoJackpotSound_ : casinoChipSound_, 0.65f);
-        SaveSettingsFile();
+        MarkSettingsDirty();
         RefreshBlackjack();
     }
 
@@ -14982,7 +15133,7 @@ private:
         casinoOpen_ = false;
         casinoDisclaimerVisible_ = false;
         if (casinoPanel_) casinoPanel_->SetVisible(false);
-        SaveSettingsFile();
+        MarkSettingsDirty();
         if (casinoFromMenu_) {
             ShowMainMenu(true);
         } else {
@@ -15115,7 +15266,7 @@ private:
                 }
                 PlayUISound();
             }
-            SaveSettingsFile();
+            MarkSettingsDirty();
             UpdateCasinoVisuals();
             return;
         }
@@ -15162,7 +15313,7 @@ private:
         casinoPendingResult_ = -1;
         // Ставки разблокированы — сгребаем фишки в банк.
         casinoSweepT_ = 0.0f;
-        SaveSettingsFile();
+        MarkSettingsDirty();
         UpdateCasinoVisuals();
     }
 
@@ -16665,7 +16816,7 @@ private:
         if (banyaSim_.ending == Banya::END_STEWARD)
             UnlockAchievement(13, "СМОТРЯЩИЙ ЗА БАНЕЙ (КОВШ И 6+ ЗАГАДОК)");
 
-        SaveSettingsFile();
+        MarkSettingsDirty();
     }
 
     void RefreshBanyaStatsTexts() {
@@ -17414,7 +17565,7 @@ private:
     void CloseArcade() {
         arcadeOpen_ = false;
         if (arcadePanel_) arcadePanel_->SetVisible(false);
-        SaveSettingsFile();
+        MarkSettingsDirty();
         if (arcadeFromMenu_) {
             ShowMainMenu(true);
         } else {
@@ -17509,7 +17660,7 @@ private:
                 arcadeSim_.rewardClaimed = true;
                 int wallet = GetMiniAppWallet(arcadeFromMenu_) + bonus;
                 SetMiniAppWallet(arcadeFromMenu_, wallet);
-                SaveSettingsFile();
+                MarkSettingsDirty();
                 PlayBanyaSound(achievementSound_, 0.85f);
             } else {
                 PlayUISound();
