@@ -1737,6 +1737,33 @@ public:
         }
         if (!engineParameters_.Contains(EP_LOG_LEVEL)) engineParameters_[EP_LOG_LEVEL] = LOG_INFO;
 
+        // ── Диагностика до создания окна ────────────────────────────────────
+        // На Windows/macOS не было аналога --diagnose-sdl: при проблеме с
+        // драйвером игрок видел «окно не открылось» и ничего больше. Теперь
+        // выбранный видеодрайвер и версия ОС попадают в лог на любой платформе.
+        // CHIKENGUN_SDL_VIDEO=offscreen|dummy|x11|windows позволяет проверить
+        // систему без монитора, не пересобирая клиент.
+        {
+            const char* videoDriver = std::getenv("CHIKENGUN_SDL_VIDEO");
+            if (videoDriver && videoDriver[0] != '\0') {
+#if defined(_WIN32)
+                _putenv_s("SDL_VIDEODRIVER", videoDriver);
+#else
+                setenv("SDL_VIDEODRIVER", videoDriver, 1);
+#endif
+                Log::WriteRaw(String("[CHIKENGUN] видеодрайвер задан вручную: ") + videoDriver + "\n");
+            }
+            Log::WriteRaw(String("[CHIKENGUN] ОС: ") + "платформа " +
+                          #if defined(_WIN32)
+                          "Windows"
+                          #elif defined(__APPLE__)
+                          "macOS"
+                          #else
+                          "Linux"
+                          #endif
+                          + ", драйвер SDL: " + (videoDriver && videoDriver[0] ? videoDriver : "авто") + "\n");
+        }
+
         // Иконка окна: без неё на панели задач висит стандартная иконка Urho3D.
         engineParameters_[EP_WINDOW_ICON] = "Textures/SplashGlow.png";
         // Версия видна и в заголовке окна, и в логе: по скриншоту понятно, чья сборка.
