@@ -2,6 +2,7 @@
 """Offline regression tests for the Urho3D Apple Silicon compatibility patch."""
 import importlib.util
 import os
+import sys
 from pathlib import Path
 import shutil
 import subprocess
@@ -144,6 +145,49 @@ class AppleCpuPatchTests(unittest.TestCase):
                     command = ["c++", "-std=c++11", "-U__linux__", "-U__APPLE__", "-U__arm64__", "-U__aarch64__"]
                     subprocess.run(command + defines + includes + [str(source), "-o", str(executable)], check=True)
                     subprocess.run([str(executable)], check=True)
+
+
+class AppleOpenGLHeaderPatchTest(unittest.TestCase):
+    """На M1/M2/M3 Urho3D 1.9 уходил в GLES2-ветку и падал на <GLES2/gl2.h>."""
+
+    ORIGINAL = (
+        "#elif defined(__ANDROID__) || defined (__arm__) || "
+        "defined(__aarch64__) || defined (__EMSCRIPTEN__)\n"
+        "#include <GLES2/gl2.h>\n"
+    )
+
+    def test_apple_arm_keeps_glew(self):
+        patched = patch.apply_gles_patch(self.ORIGINAL)
+        self.assertIn(patch.GLES_MARKER, patched)
+        self.assertIn("!defined(__APPLE__)", patched)
+        # Android по-прежнему должен получать GLES2.
+        self.assertIn("defined(__ANDROID__)", patched)
+
+    def test_idempotent(self):
+        once = patch.apply_gles_patch(self.ORIGINAL)
+        self.assertEqual(patch.apply_gles_patch(once), once)
+
+    def test_unknown_layout_is_left_alone(self):
+        foreign = "#else\n#include <GLEW/glew.h>\n"
+        self.assertEqual(patch.apply_gles_patch(foreign), foreign)
+
+    def test_main_patches_both_files(self):
+        import tempfile
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            gles = root / patch.GLES_PATH
+            gles.parent.mkdir(parents=True)
+            gles.write_text(self.ORIGINAL, encoding="utf-8")
+            cpu = root / "Source/Urho3D/Core/ProcessUtils.cpp"
+            cpu.parent.mkdir(parents=True)
+            cpu.write_text("// no cpu layout\n", encoding="utf-8")
+            old_argv = list(sys.argv)
+            sys.argv = ["patch", str(root)]
+            try:
+                patch.main()
+            finally:
+                sys.argv = old_argv
+            self.assertIn(patch.GLES_MARKER, gles.read_text(encoding="utf-8"))
 
 
 if __name__ == "__main__":

@@ -1,9 +1,22 @@
 #!/usr/bin/env python3
-"""Patch Urho3D 1.9.0 to count Apple Silicon CPUs without x86-only libcpuid.
+"""Patch Urho3D 1.9.0 for Apple Silicon desktops.
 
-The old Urho3D build does not build/install LibCpuId for ARM, but its macOS
-ProcessUtils.cpp still includes it. Apple exposes the same counts via sysctl.
-The patch is deliberately limited to Apple ARM; Intel macOS is unchanged.
+Two independent problems, both limited to Apple ARM (Intel macOS untouched):
+
+1. CPU count. The old build does not build LibCpuId for ARM, but macOS
+   ProcessUtils.cpp still includes it. Apple exposes the counts via sysctl.
+
+2. OpenGL headers. Urho3D 1.9.0 picks the graphics header by ARCHITECTURE, not
+   by the CMake flag (Source/Urho3D/GraphicsAPI/OpenGL/OGLGraphicsImpl.h):
+
+       #elif defined(__ANDROID__) || defined(__arm__) || defined(__aarch64__) ...
+       #include <GLES2/gl2.h>     // <- every Apple Silicon Mac lands here
+       #else
+       #include <GLEW/glew.h>
+
+   macOS has no GLES2 headers for desktop GL, so building on M1/M2/M3 failed
+   with "fatal error: 'GLES2/gl2.h' file not found" even for a desktop OpenGL
+   build. The fix is to keep __aarch64__ out of the GLES2 branch on Apple.
 """
 from pathlib import Path
 import sys
@@ -11,6 +24,23 @@ import sys
 
 MARKER = "CHIKENGUN_APPLE_SILICON_CPU"
 MAC_ARM = "defined(__APPLE__) && (defined(__arm64__) || defined(__aarch64__))"
+
+
+GLES_MARKER = "CHIKENGUN_APPLE_OPENGL_HEADERS"
+GLES_PATH = "Source/Urho3D/GraphicsAPI/OpenGL/OGLGraphicsImpl.h"
+GLES_OLD = "#elif defined(__ANDROID__) || defined (__arm__) || defined(__aarch64__) || defined (__EMSCRIPTEN__)"
+GLES_NEW = ("#elif defined(__ANDROID__) || defined (__arm__) || "
+            "(defined(__aarch64__) && !defined(__APPLE__)) || defined (__EMSCRIPTEN__) // " + GLES_MARKER)
+
+
+def apply_gles_patch(source):
+    """Keep Apple ARM out of the GLES2 branch of OGLGraphicsImpl.h."""
+    if GLES_MARKER in source:
+        return source
+    if GLES_OLD not in source:
+        print("[Urho3D] OGLGraphicsImpl.h layout is not 1.9.0; OpenGL header patch skipped.")
+        return source
+    return source.replace(GLES_OLD, GLES_NEW, 1)
 
 
 def apply_patch(source):
@@ -59,12 +89,22 @@ def apply_patch(source):
 def main():
     if len(sys.argv) != 2:
         raise SystemExit("Usage: patch_urho_apple_cpu.py <Urho3D source root>")
-    path = Path(sys.argv[1]) / "Source/Urho3D/Core/ProcessUtils.cpp"
+    root = Path(sys.argv[1])
+    path = root / "Source/Urho3D/Core/ProcessUtils.cpp"
     original = path.read_text(encoding="utf-8")
     patched = apply_patch(original)
     if patched != original:
         path.write_text(patched, encoding="utf-8")
         print("[Urho3D] Apple Silicon CPU detection patched using sysctl.")
+
+    # Без этой правки на M1/M2/M3 сборка падает на GLES2/gl2.h (см. docstring).
+    gles_path = root / GLES_PATH
+    if gles_path.is_file():
+        gles_original = gles_path.read_text(encoding="utf-8")
+        gles_patched = apply_gles_patch(gles_original)
+        if gles_patched != gles_original:
+            gles_path.write_text(gles_patched, encoding="utf-8")
+            print("[Urho3D] Apple Silicon OpenGL headers patched (GLEW instead of GLES2).")
 
 
 if __name__ == "__main__":

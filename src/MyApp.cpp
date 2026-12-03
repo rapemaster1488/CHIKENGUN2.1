@@ -10310,13 +10310,13 @@ private:
     void LoadLocalization() {
         auto* cache = GetSubsystem<ResourceCache>();
         if (!cache) return;
-        // Коды языков — фиксированный список: для каждого свой файл. Один и тот же
-        // формат {"key": {"ru": "...", "en": "..."}} во всех.
-        static const char* kFiles[Loc::LANG_COUNT] = {
-            "StringsEnRu.json", "StringsEnRu.json", "StringsDe.json", "StringsLv.json"
+        // Базовый файл содержит все языки; отдельные StringsDe/StringsLv —
+        // оверлей: их строки дополняют недостающее, но не перетирают базовые.
+        static const char* kFiles[] = {
+            "StringsEnRu.json", "StringsDe.json", "StringsLv.json"
         };
-        for (int i = 0; i < Loc::LANG_COUNT; ++i) {
-            const String path = kFiles[i];
+        for (const char* fileName : kFiles) {
+            const String path = fileName;
             SharedPtr<File> file = cache->GetFile(path);
             if (!file) continue;
             // В Urho3D 1.9 Deserializer::ReadBuffer() отдаёт Vector<byte>.
