@@ -1352,6 +1352,7 @@ private:
     SharedPtr<UIElement> helpPanel_;
     bool helpOpen_ = false;
     bool helpShownOnce_ = false;   // подсказка по управлению: прячется вместе с HUD
+    bool firstRunIntro_ = false;   // показать экран «с чего начать» на первом старте
     
     // Ресурсы
     Model* boxModel_ = nullptr;
@@ -10456,6 +10457,7 @@ private:
 
         XMLElement prog = rootEl.GetChild("progress");
         if (!prog) prog = rootEl;
+        helpShownOnce_ = XmlGetInt(prog, "helpSeen", helpShownOnce_ ? 1 : 0) != 0;
         if (prog.HasAttribute("highscore"))
             highScore_ = Max(0, XmlGetInt(prog, "highscore", highScore_));
         if (prog.HasAttribute("achievements"))
@@ -10541,6 +10543,7 @@ private:
         snd.SetString("music", String(musicVolume_));
         XMLElement prog = rootEl.CreateChild("progress");
         XmlSetInt(prog, "highscore",    highScore_);
+        XmlSetInt(prog, "helpSeen",     helpShownOnce_ ? 1 : 0);
         XmlSetInt(prog, "achievements", achievementsMask_);
         XmlSetInt(prog, "banyaSeen",    banyaSim_.lifetime.seenEndingsMask);
         XmlSetInt(prog, "banyaRuns",    banyaSim_.lifetime.runs);
@@ -11441,8 +11444,15 @@ private:
         ShowMainMenu(false);
         TriggerMissionDeploy(mode);
 
-        if (!helpShownOnce_) {
+        // Первый запуск: 12 стволов, 8 гаджетов, 6 мини-игр и казино сваливаются
+        // сразу, поэтому вместо пустого экрана показываем справку по управлению
+        // один раз. helpShownOnce_ сохраняется вместе с настройками.
+        if (!helpShownOnce_ && !firstRunIntro_) {
+            firstRunIntro_ = true;
             helpShownOnce_ = true;
+            MarkSettingsDirty();
+            ToggleHelp();
+            ShowMessage("Первый запуск: WASD — движение, ЛКМ — огонь, F1 — вся справка");
         }
     }
 
