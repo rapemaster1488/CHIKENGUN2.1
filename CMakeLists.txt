@@ -77,6 +77,16 @@ else()
 endif()
 add_test(NAME Gamepad COMMAND test_gamepad)
 
+# Локализация: разбор Data/Strings*.json, фолбэк «язык -> русский -> ключ»,
+# устойчивость к обрезанному файлу. Строки UTF-8 и \u-эскейпы.
+add_executable(test_loc tests/test_loc.cpp)
+if(MSVC)
+    target_compile_options(test_loc PRIVATE /O2 /W3 /EHsc /UNDEBUG)
+else()
+    target_compile_options(test_loc PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME Localization COMMAND test_loc)
+
 # 6. Боевое ядро: сетка статики (эквивалентна линейному перебору) и реакция на попадание.
 add_executable(test_combat_core tests/test_combat_core.cpp)
 target_include_directories(test_combat_core PRIVATE src)

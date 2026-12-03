@@ -114,7 +114,8 @@
 #include "CasinoCinematic.h"
 #include "KeyboardMap.h"
 #include "KeyBinds.h"
-#include "Gamepad.h"    // геймпад: оси/курок -> намерение игрока   // переназначение управления (строки «Управление» в настройках)
+#include "Gamepad.h"
+#include "Loc.h"        // локализация UI (Data/StringsEnRu.json)    // геймпад: оси/курок -> намерение игрока   // переназначение управления (строки «Управление» в настройках)
 #include "RouletteWheel3D.h"
 #include "CasinoTable.h"
 // Политика качества казино: что снимать при нехватке FPS и в каком порядке.
@@ -747,7 +748,7 @@ private:
     int menuSel_ = 0;               // 0 тир, 1 арена, 2 баня, 3 рулетка, 4 миниигры, 5 настройки, 6 выход
     bool inSettings_ = false;
     int settingsSel_ = 0;
-    static constexpr int SETTINGS_ROW_COUNT = 21;   // 14 настроек + 6 привязок + «Готово»
+    static constexpr int SETTINGS_ROW_COUNT = 22;   // 14 настроек + 1 язык + 6 привязок + «Готово»
     int gfxQualityIdx_ = 2;         // 0=НИЗКИЙ 1=СРЕДНИЙ 2=ВЫСОКИЙ PBR (быстрый 4K баланс) 3=4K УЛЬТРА
 
     // ── Авто-детект железа (см. src/PerfTier.h) ─────────────────────────────
@@ -1318,6 +1319,7 @@ private:
     Vector<FeedEntry> killFeed_;
     float arenaTime_ = 0.0f;      // время, прожитое в арене (статистика)
     int mouseSensIdx_ = 1;        // 0 — низкая, 1 — обычная, 2 — высокая
+    int locLanguage_ = 0;         // Loc::Lang: 0 русский, 1 english, 2 deutsch, 3 latviešu
 
     // ── Переназначение управления ───────────────────────────────────────────
     // Канонические клавиши (ASCII, как SDLK_*) хранятся в KeyBinds.h; здесь —
@@ -1333,6 +1335,18 @@ private:
     bool padConnected_ = false;
     Pad::Device inputDevice_ = Pad::DEVICE_KEYBOARD_MOUSE;
     static constexpr float PAD_AIM_SPEED = 150.0f;   // град/сек на полный наклон стика
+
+    // ── Локализация (src/Loc.h) ─────────────────────────────────────────────
+    // Таблицы Data/Strings*.json существовали давно, но код не читал их ни разу.
+    Loc::Catalog locCatalog_;
+    Loc::Lang locLang_ = Loc::LANG_RU;
+    // Перевод по ключу; если в каталоге нет — отдаём переданный русский текст,
+    // чтобы новый код не ломался из-за ещё не добавленной строки.
+    String Tr(const char* key, const char* fallbackRu) const {
+        const std::string translated = locCatalog_.Translate(key, locLang_);
+        if (translated.empty() || translated == key) return String(fallbackRu);
+        return String(translated.c_str());
+    }
 
     // Справка по управлению (F1). При первом старте показывается автоматически.
     SharedPtr<UIElement> helpPanel_;
@@ -1846,6 +1860,7 @@ public:
         g_gameRng.Seed(Casino::EntropySeed());
 
         LogStartupEnvironment();
+        LoadLocalization();
 
         // Фикс "Failed to add resource path 'Data'/'CoreData'".
         // Application уже добавил абсолютный путь Data/ (от exeDir или cwd).
@@ -10252,6 +10267,46 @@ private:
         }
     }
 
+    // Читаем таблицу строк из Data. Файл маленький и плоский, поэтому разбор
+    // свой (src/Loc.h), без притаскивания JSON-зависимости в игру.
+    // После смены языка статический текст (заголовок меню, подпись под ним)
+    // нужно перерисовать: он создаётся один раз при сборке UI.
+    void RefreshLocalizedStaticTexts() {
+        if (menuTitle_) menuTitle_->SetText(Tr("menu.title", "CHIKENGUN 2.5"));
+        if (menuHint_)
+            menuHint_->SetText(Tr("menu.hint", "WASD — выбор  •  ENTER — подтвердить  •  ESC — выход"));
+        if (mainMenuPanel_) UpdateMainMenuSelection();
+        if (inSettings_) UpdateSettingsDisplay();
+    }
+
+    void LoadLocalization() {
+        auto* cache = GetSubsystem<ResourceCache>();
+        if (!cache) return;
+        // Коды языков — фиксированный список: для каждого свой файл. Один и тот же
+        // формат {"key": {"ru": "...", "en": "..."}} во всех.
+        static const char* kFiles[Loc::LANG_COUNT] = {
+            "StringsEnRu.json", "StringsEnRu.json", "StringsDe.json", "StringsLv.json"
+        };
+        for (int i = 0; i < Loc::LANG_COUNT; ++i) {
+            const String path = kFiles[i];
+            SharedPtr<File> file = cache->GetFile(path);
+            if (!file) continue;
+            // В Urho3D 1.9 Deserializer::ReadBuffer() отдаёт Vector<byte>.
+            const Vector<byte> bytes = file->ReadBuffer();
+            std::string text;
+            if (!bytes.Empty())
+                text.assign(reinterpret_cast<const char*>(&bytes[0]), (std::size_t)bytes.Size());
+            if (!locCatalog_.LoadJson(text))
+                Log::WriteRaw(String("[CHIKENGUN] таблица строк ") + path + " не разобрана\n");
+        }
+        if (settingsFileHasGfx_) {
+            // Язык мог быть выбран игроком раньше — уважаем сохранённое значение.
+            locLang_ = (Loc::Lang)Clamp(locLanguage_, 0, (int)Loc::LANG_COUNT - 1);
+        }
+        Log::WriteRaw(String("[CHIKENGUN] язык интерфейса: ") + Loc::LangName(locLang_) +
+                      ", строк в таблице: " + String((int)locCatalog_.Size()) + "\n");
+    }
+
     // Одна строка окружения в лог: по ней разбираются «не запускается» и просадки
     // без просьб прислать DxDiag. Пишется уже после поднятия Graphics.
     void LogStartupEnvironment() {
@@ -10356,6 +10411,7 @@ private:
         fovBase_        = (float)Clamp(XmlGetInt(gfx, "fov", (int)fovBase_), 75, 105);
         mouseSensIdx_   = Clamp(XmlGetInt(gfx, "mouse",       mouseSensIdx_),  0, 2);
         atmosphereIdx_  = Clamp(XmlGetInt(gfx, "atmosphere",  atmosphereIdx_), 0, 3);
+        locLanguage_    = Clamp(XmlGetInt(gfx, "language",    locLanguage_),    0, (int)Loc::LANG_COUNT - 1);
         // Привязки управления: читаем только валидные коды, иначе остаётся
         // значение по умолчанию (повреждённый файл не должен «отключать» WASD).
         for (int i = 0; i < Binds::ACT_ACTION_COUNT; ++i) {
@@ -10446,6 +10502,7 @@ private:
         XmlSetInt(gfx, "fov",           (int)fovBase_);
         XmlSetInt(gfx, "mouse",         mouseSensIdx_);
         XmlSetInt(gfx, "atmosphere",    atmosphereIdx_);
+        XmlSetInt(gfx, "language",      locLanguage_);
         // Привязки: отдельным атрибутом на действие, чтобы файл оставался
         // читаемым и старые версии просто игнорировали незнакомые ключи.
         for (int i = 0; i < Binds::ACT_ACTION_COUNT; ++i) {
@@ -10964,15 +11021,17 @@ private:
     }
 
     void UpdateMainMenuSelection() {
-        static const char* labels[7] = {
-            "Полигон",
-            "Арена",
-            "Баня",
-            "Казино",
-            "Мини-игры",
-            "Настройки",
-            "ВЫХОД"
+        // Подписи через таблицу строк: ключ + русский текст как фолбэк, чтобы
+        // отсутствующая строка никогда не давала пустой пункт меню.
+        static const char* labelKeys[7] = {
+            "menu.range", "menu.arena", "menu.banya", "menu.casino",
+            "menu.arcade", "menu.settings", "menu.quit"
         };
+        static const char* labelRu[7] = {
+            "Полигон", "Арена", "Баня", "Казино", "Мини-игры", "Настройки", "ВЫХОД"
+        };
+        String labels[7];
+        for (int li = 0; li < 7; ++li) labels[li] = Tr(labelKeys[li], labelRu[li]);
         auto* gfx = GetSubsystem<Graphics>();
         int sw = gfx->GetWidth();
         for (unsigned i = 0; i < (unsigned)mainMenuItems_.Size() && i < 7u; ++i) {
@@ -11080,35 +11139,40 @@ private:
         static const char* fpsNames[4]    = { "60 FPS", "120 FPS", "БЕЗ ЛИМИТА", "240 FPS" };
         static const char* sensNames[3]   = { "Низкая", "Обычная", "Высокая" };
 
-        const char* names[SETTINGS_ROW_COUNT] = {
-            "Пресет графики",
-            "Разрешение рендера",
-            "Режим экрана",
-            "Монитор экрана",
-            "Сглаживание MSAA + FXAA",
-            "Карты теней (4 каскада)",
-            "SSAO4K (затенение углов)",
+        // Часть имён — через таблицу строк (ключ есть в Data/StringsEnRu.json),
+        // часть остаётся русской строкой: Tr() вернёт фолбэк, если ключа нет.
+        String namesStorage[SETTINGS_ROW_COUNT] = {
+            Tr("settings.graphics",   "Пресет графики"),
+            Tr("settings.resolution", "Разрешение рендера"),
+            Tr("settings.mode",       "Режим экрана"),
+            Tr("settings.monitor",    "Монитор экрана"),
+            Tr("settings.msaa",       "Сглаживание MSAA + FXAA"),
+            Tr("settings.shadows",    "Карты теней (4 каскада)"),
+            Tr("settings.ssao",       "SSAO4K (затенение углов)"),
             // Раньше эта строка обещала bloom, но он выключен всегда (в своё
             // время «сжёг» комнату казино), и настройка влияла только на
             // тонмаппинг — то есть название врало. Теперь честно.
-            "Тонмаппинг: HDR / SDR",
-            "Резкость CAS 4K Contrast",
-            "Фильтрация 4K текстур",
-            "Лимит кадров / VSync",
-            "Поле зрения камеры (FOV)",
-            "Чувствительность мыши",
-            "Громкость эффектов / музыки",
+            Tr("settings.tonemap",  "Тонмаппинг: HDR / SDR"),
+            Tr("settings.sharpen",  "Резкость CAS 4K Contrast"),
+            Tr("settings.filter",   "Фильтрация 4K текстур"),
+            Tr("settings.fps",      "Лимит кадров / VSync"),
+            Tr("settings.fov",      "Поле зрения камеры (FOV)"),
+            Tr("settings.mouse",    "Чувствительность мыши"),
+            Tr("settings.volume",   "Громкость эффектов / музыки"),
+            Tr("menu.language",     "Язык интерфейса (Language)"),
             // ── Переназначение управления (src/KeyBinds.h) ──
-            "Управление: Вперёд",
-            "Управление: Назад",
-            "Управление: Влево",
-            "Управление: Вправо",
-            "Управление: Прыжок",
-            "Управление: Перезарядка",
-            "Готово"
+            Tr("settings.bind.forward", "Управление: Вперёд"),
+            Tr("settings.bind.back",    "Управление: Назад"),
+            Tr("settings.bind.left",    "Управление: Влево"),
+            Tr("settings.bind.right",   "Управление: Вправо"),
+            Tr("settings.bind.jump",    "Управление: Прыжок"),
+            Tr("settings.bind.reload",  "Управление: Перезарядка"),
+            Tr("settings.done",         "Готово")
         };
-        static_assert(SETTINGS_ROW_COUNT == 21, "имена строк ниже должны совпадать со счётчиком");
-        static constexpr int kFirstBindRow = 14;   // с какой строки начинаются привязки
+        const String* names = namesStorage;
+        static_assert(SETTINGS_ROW_COUNT == 22, "имена строк ниже должны совпадать со счётчиком");
+        static constexpr int kLanguageRow = 14;    // строка выбора языка
+        static constexpr int kFirstBindRow = 15;   // с какой строки начинаются привязки
 
         auto* gfx = GetSubsystem<Graphics>();
         int monCount = gfx ? Max(1, gfx->GetMonitorCount()) : 1;
@@ -11142,6 +11206,7 @@ private:
         vals[11] = String((int)fovBase_) + "°";
         vals[12] = sensNames[Clamp(mouseSensIdx_, 0, 2)];
         vals[13] = "SFX " + String((int)(sfxVolume_ * 100.0f + 0.5f)) + "%  /  МУЗ " + String((int)(musicVolume_ * 100.0f + 0.5f)) + "%";
+        vals[kLanguageRow] = Loc::LangName((Loc::Lang)Clamp(locLanguage_, 0, (int)Loc::LANG_COUNT - 1));
         // Строки привязок: клавиша + предупреждение о конфликте рядом, чтобы
         // игрок не узнал о нём только в бою.
         for (int i = 0; i < Binds::ACT_ACTION_COUNT; ++i) {
@@ -11171,6 +11236,17 @@ private:
 
     void ChangeSetting(int delta) {
         bool displayChanged = false;
+        // Строка языка: переключение вперёд/назад по кругу, сразу с записью
+        // выбора (сам текст перерисуется при следующем UpdateSettingsDisplay).
+        if (settingsSel_ == 14 /* строка языка */) {
+            const int count = (int)Loc::LANG_COUNT;
+            locLanguage_ = ((locLanguage_ + (delta >= 0 ? 1 : count - 1)) % count + count) % count;
+            locLang_ = (Loc::Lang)locLanguage_;
+            MarkSettingsDirty();
+            RefreshLocalizedStaticTexts();
+            PlayUISound();
+            return;
+        }
         auto* gfx = GetSubsystem<Graphics>();
         int monCount = gfx ? Max(1, gfx->GetMonitorCount()) : 1;
         switch (settingsSel_) {
