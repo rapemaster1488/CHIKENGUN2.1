@@ -113,6 +113,7 @@
 #include "CasinoAnim2.h"
 #include "CasinoCinematic.h"
 #include "KeyboardMap.h"
+#include "KeyBinds.h"   // переназначение управления (строки «Управление» в настройках)
 #include "RouletteWheel3D.h"
 #include "CasinoTable.h"
 // Политика качества казино: что снимать при нехватке FPS и в каком порядке.
@@ -745,7 +746,7 @@ private:
     int menuSel_ = 0;               // 0 тир, 1 арена, 2 баня, 3 рулетка, 4 миниигры, 5 настройки, 6 выход
     bool inSettings_ = false;
     int settingsSel_ = 0;
-    static constexpr int SETTINGS_ROW_COUNT = 15;
+    static constexpr int SETTINGS_ROW_COUNT = 21;   // 14 настроек + 6 привязок + «Готово»
     int gfxQualityIdx_ = 2;         // 0=НИЗКИЙ 1=СРЕДНИЙ 2=ВЫСОКИЙ PBR (быстрый 4K баланс) 3=4K УЛЬТРА
 
     // ── Авто-детект железа (см. src/PerfTier.h) ─────────────────────────────
@@ -1316,6 +1317,13 @@ private:
     Vector<FeedEntry> killFeed_;
     float arenaTime_ = 0.0f;      // время, прожитое в арене (статистика)
     int mouseSensIdx_ = 1;        // 0 — низкая, 1 — обычная, 2 — высокая
+
+    // ── Переназначение управления ───────────────────────────────────────────
+    // Канонические клавиши (ASCII, как SDLK_*) хранятся в KeyBinds.h; здесь —
+    // состояние диалога «нажмите новую клавишу».
+    Binds::Binding keyBinds_ = Binds::Defaults();
+    bool awaitingKeyBind_ = false;     // ждём нажатия для строки settingsSel_
+    String keyBindMessage_;            // «W уже занята: Назад» и подобное
 
     // Справка по управлению (F1). При первом старте показывается автоматически.
     SharedPtr<UIElement> helpPanel_;
@@ -6666,18 +6674,34 @@ private:
         pitch_ = Clamp(pitch_, -GameConstants::MAX_PITCH, GameConstants::MAX_PITCH);
     }
 
+    // Скриншоты пишем в пользовательскую папку, а не в ProgramDir(): при установке
+    // в /usr, /opt или Program Files запись молча проваливалась. Имя с датой,
+    // чтобы файлы сортировались по времени в любом файловом менеджере.
     void Save4KScreenshot() {
         auto* gfx = GetSubsystem<Graphics>();
         auto* fs  = GetSubsystem<FileSystem>();
         if (!gfx || !fs) return;
-        String dir = fs->GetProgramDir() + "Screenshots/";
-        if (!fs->DirExists(dir)) fs->CreateDir(dir);
-        Image img(context_);
-        if (gfx->TakeScreenShot(img)) {
-            String path = dir + "chikengun_4k_" + String((int)(timeAcc_ * 100.0f)) + ".png";
-            if (img.SavePNG(path))
-                ShowMessage("4K скриншот сохранён: Screenshots/chikengun_4k_" + String((int)(timeAcc_ * 100.0f)) + ".png");
+        String dir = AddTrailingSlash(fs->GetAppPreferencesDir("CHIKENGUN", "CHIKENGUN2.1")) + "Screenshots";
+        if (dir == "." + String("/Screenshots")) dir = "Screenshots";
+        if (!fs->DirExists(dir) && !fs->CreateDir(dir)) {
+            // Крайний случай (read-only профиль): не оставляем игрока без скриншота.
+            dir = fs->GetProgramDir() + "Screenshots";
+            if (!fs->DirExists(dir)) fs->CreateDir(dir);
         }
+        Image img(context_);
+        if (!gfx->TakeScreenShot(img)) {
+            ShowMessage("Не удалось снять скриншот (нет доступа к кадру)");
+            return;
+        }
+        char stamp[32] = {};
+        const time_t now = time(nullptr);
+        if (now == (time_t)-1 || !std::strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", std::localtime(&now)))
+            std::snprintf(stamp, sizeof(stamp), "%d", (int)(timeAcc_ * 100.0f));
+        const String path = AddTrailingSlash(dir) + String("chikengun_") + stamp + ".png";
+        if (img.SavePNG(path))
+            ShowMessage(String("Скриншот сохранён: ") + path);
+        else
+            ShowMessage(String("Не удалось сохранить скриншот в ") + dir);
     }
     
     void HandleKeyDown(StringHash eventType, VariantMap& eventData) {
@@ -6880,11 +6904,47 @@ private:
             RestoreMenuCursorOnce();
             if (inSettings_) {
                 const int kRows = SETTINGS_ROW_COUNT;
+                // Режим «нажмите новую клавишу»: следующее нажатие — это и есть
+                // ответ. ESC отменяет, занятые клавиши (меню/уже назначенные)
+                // отклоняются с объяснением, а не молча.
+                if (awaitingKeyBind_) {
+                    const int action = settingsSel_ - 14;   // строки 14..19 — привязки
+                    if (key == KEY_ESCAPE) {
+                        awaitingKeyBind_ = false;
+                        keyBindMessage_ = "Назначение отменено";
+                    } else if (action >= 0 && action < Binds::ACT_ACTION_COUNT) {
+                        if (!Binds::IsAssignable(key)) {
+                            keyBindMessage_ = String(Binds::KeyName(key)) + " занята меню — выберите другую";
+                        } else if (const int clash = Binds::ConflictWith(keyBinds_, action, key); clash >= 0) {
+                            keyBindMessage_ = String(Binds::KeyName(key)) + " уже назначена на «" + Binds::ActionName(clash) + "»";
+                        } else {
+                            *Binds::Field(keyBinds_, action) = key;
+                            awaitingKeyBind_ = false;
+                            keyBindMessage_ = String("Готово: ") + Binds::ActionName(action) + " → " + Binds::KeyName(key);
+                            MarkSettingsDirty();
+                        }
+                    } else {
+                        awaitingKeyBind_ = false;
+                    }
+                    PlayUISound();
+                    UpdateSettingsDisplay();
+                    return;
+                }
                 if (key == KEY_UP || key == KEY_W) { settingsSel_ = (settingsSel_ + kRows - 1) % kRows; PlayUISound(); UpdateSettingsDisplay(); }
                 else if (key == KEY_DOWN || key == KEY_S) { settingsSel_ = (settingsSel_ + 1) % kRows; PlayUISound(); UpdateSettingsDisplay(); }
-                else if (key == KEY_LEFT || key == KEY_A) { ChangeSetting(-1); }
+                else if (key == KEY_LEFT || key == KEY_A) { if (settingsSel_ < 14) ChangeSetting(-1); }
                 else if (key == KEY_RIGHT || key == KEY_D) { ChangeSetting(1); }
-                else if (key == KEY_RETURN || key == KEY_SPACE) { if (settingsSel_ == kRows - 1) ShowSettings(false); else ChangeSetting(1); }
+                else if (key == KEY_RETURN || key == KEY_SPACE) {
+                    if (settingsSel_ == kRows - 1) { ShowSettings(false); }
+                    else if (settingsSel_ >= 14 && settingsSel_ < 14 + Binds::ACT_ACTION_COUNT) {
+                        // Строка привязки: не «переключить значение», а ждать клавишу.
+                        awaitingKeyBind_ = true;
+                        keyBindMessage_ = String("Нажмите клавишу для «") + Binds::ActionName(settingsSel_ - 14) + "» (ESC — отмена)";
+                        PlayUISound();
+                        UpdateSettingsDisplay();
+                    }
+                    else ChangeSetting(1);
+                }
                 else if (key == KEY_ESCAPE) { ShowSettings(false); }
                 return;
             }
@@ -7045,7 +7105,9 @@ private:
             return;
         }
 
-        if (key == KEY_R && !inMenu_ && !weapon_.isReloading_) {
+        // Перезарядка: клавиша из настроек (по умолчанию R). Сравниваем
+        // канонический код, поэтому перепривязка работает и на другой раскладке.
+        if (key == keyBinds_.reload && !inMenu_ && !weapon_.isReloading_) {
             StartReload();
         }
         
@@ -7200,10 +7262,11 @@ private:
         Vector3 forward = yawRot * Vector3(0.0f, 0.0f, 1.0f);
         Vector3 right   = yawRot * Vector3(1.0f, 0.0f, 0.0f);
         Vector3 dir = Vector3::ZERO;
-        if (KeyHeld(input, 'w')) dir += forward;
-        if (KeyHeld(input, 's')) dir -= forward;
-        if (KeyHeld(input, 'd')) dir += right;
-        if (KeyHeld(input, 'a')) dir -= right;
+        // Привязки из настроек (src/KeyBinds.h): игрок мог переназначить WASD.
+        if (KeyHeld(input, keyBinds_.forward)) dir += forward;
+        if (KeyHeld(input, keyBinds_.back))    dir -= forward;
+        if (KeyHeld(input, keyBinds_.right))   dir += right;
+        if (KeyHeld(input, keyBinds_.left))    dir -= right;
         if (dir.LengthSquared() < 0.01f) dir = forward;
         dir.Normalize();
 
@@ -7858,10 +7921,11 @@ private:
         Vector3 right = yawRot * Vector3(1.0f, 0.0f, 0.0f);
 
         Vector3 wishDir = Vector3::ZERO;
-        if (KeyHeld(input, 'w')) wishDir += forward;
-        if (KeyHeld(input, 's')) wishDir -= forward;
-        if (KeyHeld(input, 'd')) wishDir += right;
-        if (KeyHeld(input, 'a')) wishDir -= right;
+        // Привязки из настроек (src/KeyBinds.h): игрок мог переназначить WASD.
+        if (KeyHeld(input, keyBinds_.forward)) wishDir += forward;
+        if (KeyHeld(input, keyBinds_.back))    wishDir -= forward;
+        if (KeyHeld(input, keyBinds_.right))   wishDir += right;
+        if (KeyHeld(input, keyBinds_.left))    wishDir -= right;
         if (wishDir.LengthSquared() > 0.0f) wishDir.Normalize();
 
         bool wantCrouch = input->GetKeyDown(KEY_LCTRL) || input->GetKeyDown(KEY_RCTRL) || KeyHeld(input, 'c');
@@ -7930,7 +7994,7 @@ private:
         else coyoteTimer_ -= dt;
         if (jumpBufferTimer_ > 0.0f) jumpBufferTimer_ -= dt;
 
-        bool wantJump = KeyHeld(input, ' ');
+        bool wantJump = KeyHeld(input, keyBinds_.jump);
         if (wantJump && jumpBufferTimer_ <= 0.0f) jumpBufferTimer_ = GameConstants::JUMP_BUFFER_TIME;
 
         if (jumpBufferTimer_ > 0.0f && coyoteTimer_ > 0.0f) {
@@ -10204,6 +10268,15 @@ private:
         fovBase_        = (float)Clamp(XmlGetInt(gfx, "fov", (int)fovBase_), 75, 105);
         mouseSensIdx_   = Clamp(XmlGetInt(gfx, "mouse",       mouseSensIdx_),  0, 2);
         atmosphereIdx_  = Clamp(XmlGetInt(gfx, "atmosphere",  atmosphereIdx_), 0, 3);
+        // Привязки управления: читаем только валидные коды, иначе остаётся
+        // значение по умолчанию (повреждённый файл не должен «отключать» WASD).
+        for (int i = 0; i < Binds::ACT_ACTION_COUNT; ++i) {
+            int* v = Binds::Field(keyBinds_, i);
+            if (!v) continue;
+            const String attr = "bind_" + String(Binds::ActionName(i));
+            const int saved = XmlGetInt(gfx, attr.CString(), *v);
+            if (Binds::IsAssignable(saved)) *v = saved;
+        }
 
         XMLElement snd = rootEl.GetChild("sound");
         if (!snd) snd = rootEl;
@@ -10285,6 +10358,12 @@ private:
         XmlSetInt(gfx, "fov",           (int)fovBase_);
         XmlSetInt(gfx, "mouse",         mouseSensIdx_);
         XmlSetInt(gfx, "atmosphere",    atmosphereIdx_);
+        // Привязки: отдельным атрибутом на действие, чтобы файл оставался
+        // читаемым и старые версии просто игнорировали незнакомые ключи.
+        for (int i = 0; i < Binds::ACT_ACTION_COUNT; ++i) {
+            const int* v = Binds::Field(keyBinds_, i);
+            if (v) XmlSetInt(gfx, ("bind_" + String(Binds::ActionName(i))).CString(), *v);
+        }
         XMLElement snd = rootEl.CreateChild("sound");
         snd.SetString("sfx", String(sfxVolume_));
         snd.SetString("music", String(musicVolume_));
@@ -10931,8 +11010,17 @@ private:
             "Поле зрения камеры (FOV)",
             "Чувствительность мыши",
             "Громкость эффектов / музыки",
+            // ── Переназначение управления (src/KeyBinds.h) ──
+            "Управление: Вперёд",
+            "Управление: Назад",
+            "Управление: Влево",
+            "Управление: Вправо",
+            "Управление: Прыжок",
+            "Управление: Перезарядка",
             "Готово"
         };
+        static_assert(SETTINGS_ROW_COUNT == 21, "имена строк ниже должны совпадать со счётчиком");
+        static constexpr int kFirstBindRow = 14;   // с какой строки начинаются привязки
 
         auto* gfx = GetSubsystem<Graphics>();
         int monCount = gfx ? Max(1, gfx->GetMonitorCount()) : 1;
@@ -10966,7 +11054,22 @@ private:
         vals[11] = String((int)fovBase_) + "°";
         vals[12] = sensNames[Clamp(mouseSensIdx_, 0, 2)];
         vals[13] = "SFX " + String((int)(sfxVolume_ * 100.0f + 0.5f)) + "%  /  МУЗ " + String((int)(musicVolume_ * 100.0f + 0.5f)) + "%";
-        vals[14] = "‹ СОХРАНИТЬ И ВЫЙТИ В МЕНЮ";
+        // Строки привязок: клавиша + предупреждение о конфликте рядом, чтобы
+        // игрок не узнал о нём только в бою.
+        for (int i = 0; i < Binds::ACT_ACTION_COUNT; ++i) {
+            const int canonical = *Binds::Field(keyBinds_, i);
+            String bind = Binds::KeyName(canonical);
+            const int clash = Binds::ConflictWith(keyBinds_, i, canonical);
+            if (clash >= 0) bind += String("  ⚠ занята: ") + Binds::ActionName(clash);
+            if (awaitingKeyBind_ && settingsSel_ == kFirstBindRow + i) bind = "НАЖМИТЕ КЛАВИШУ…";
+            vals[kFirstBindRow + i] = bind;
+        }
+        const String readyText = "‹ СОХРАНИТЬ И ВЫЙТИ В МЕНЮ";
+        // Строка с ошибкой назначения клавиши: игрок должен видеть причину
+        // («ESC занят меню», «клавиша уже занята») прямо на панели.
+        vals[SETTINGS_ROW_COUNT - 1] = keyBindMessage_.Empty()
+            ? readyText
+            : String("⚠ ") + keyBindMessage_ + "  |  " + readyText;
 
         for (unsigned i = 0; i < (unsigned)settingsItems_.Size() && i < (unsigned)SETTINGS_ROW_COUNT; ++i) {
             bool sel = ((int)i == settingsSel_);

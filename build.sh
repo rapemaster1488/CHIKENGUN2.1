@@ -242,6 +242,8 @@ if [ "$TESTS_ONLY" -eq 1 ]; then
     "$ROOT/build/test_casino_cine${EXE_EXT}"
     "$CXX" -O2 -std=c++17 -Wall -Wextra -Werror -UNDEBUG "$ROOT/tests/test_keyboard_map.cpp" -o "$ROOT/build/test_keyboard_map${EXE_EXT}"
     "$ROOT/build/test_keyboard_map${EXE_EXT}"
+    "$CXX" -O2 -std=c++17 -Wall -Wextra -Werror -UNDEBUG "$ROOT/tests/test_keybinds.cpp" -o "$ROOT/build/test_keybinds${EXE_EXT}"
+    "$ROOT/build/test_keybinds${EXE_EXT}"
     "$CXX" -O2 -std=c++17 -Wall -Wextra -Werror -UNDEBUG "$ROOT/tests/test_roulette_wheel3d.cpp" -o "$ROOT/build/test_roulette_wheel3d${EXE_EXT}"
     "$ROOT/build/test_roulette_wheel3d${EXE_EXT}"
     "$CXX" -O2 -std=c++17 -Wall -Wextra -Werror -UNDEBUG "$ROOT/tests/test_casino_table.cpp" -o "$ROOT/build/test_casino_table${EXE_EXT}"

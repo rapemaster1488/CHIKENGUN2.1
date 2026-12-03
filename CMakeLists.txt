@@ -58,6 +58,16 @@ else()
 endif()
 add_test(NAME KeyboardMap COMMAND test_keyboard_map)
 
+# Переназначение управления (src/KeyBinds.h): значения по умолчанию, имена клавиш,
+# запрет на занятые клавиши и обнаружение конфликтов между действиями.
+add_executable(test_keybinds tests/test_keybinds.cpp)
+if(MSVC)
+    target_compile_options(test_keybinds PRIVATE /O2 /W3 /EHsc /UNDEBUG)
+else()
+    target_compile_options(test_keybinds PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME KeyBinds COMMAND test_keybinds)
+
 # 6. Боевое ядро: сетка статики (эквивалентна линейному перебору) и реакция на попадание.
 add_executable(test_combat_core tests/test_combat_core.cpp)
 target_include_directories(test_combat_core PRIVATE src)
