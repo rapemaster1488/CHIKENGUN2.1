@@ -14,6 +14,7 @@ bin/MyShooter
 *.so.*
 
 # --- логи и артефакты запуска ---
+build.log
 *.log
 Urho3D.log
 run_log.txt

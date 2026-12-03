@@ -58,6 +58,35 @@ else()
 endif()
 add_test(NAME KeyboardMap COMMAND test_keyboard_map)
 
+# Переназначение управления (src/KeyBinds.h): значения по умолчанию, имена клавиш,
+# запрет на занятые клавиши и обнаружение конфликтов между действиями.
+add_executable(test_keybinds tests/test_keybinds.cpp)
+if(MSVC)
+    target_compile_options(test_keybinds PRIVATE /O2 /W3 /EHsc /UNDEBUG)
+else()
+    target_compile_options(test_keybinds PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME KeyBinds COMMAND test_keybinds)
+
+# Геймпад: мёртвая зона, инверсия оси Y, аналоговый курок, разные зоны прицела.
+add_executable(test_gamepad tests/test_gamepad.cpp)
+if(MSVC)
+    target_compile_options(test_gamepad PRIVATE /O2 /W3 /EHsc /UNDEBUG)
+else()
+    target_compile_options(test_gamepad PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME Gamepad COMMAND test_gamepad)
+
+# Локализация: разбор Data/Strings*.json, фолбэк «язык -> русский -> ключ»,
+# устойчивость к обрезанному файлу. Строки UTF-8 и \u-эскейпы.
+add_executable(test_loc tests/test_loc.cpp)
+if(MSVC)
+    target_compile_options(test_loc PRIVATE /O2 /W3 /EHsc /UNDEBUG)
+else()
+    target_compile_options(test_loc PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME Localization COMMAND test_loc)
+
 # 6. Боевое ядро: сетка статики (эквивалентна линейному перебору) и реакция на попадание.
 add_executable(test_combat_core tests/test_combat_core.cpp)
 target_include_directories(test_combat_core PRIVATE src)
@@ -189,6 +218,18 @@ else()
     target_compile_options(test_move_solve PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
 endif()
 add_test(NAME MoveSolve COMMAND test_move_solve)
+# Ни один тест не должен держать job до 6 часов: зависание — это падение с
+# понятным логом, а не «висящий» прогон. 120 с с запасом на медленных раннерах
+# (самый долгий набор — генератор 4K-текстур — укладывается в ~10 с).
+set(CHIKENGUN_FAST_TESTS
+    CorePhysicsAndAssets MonitorLayout CasinoCinematic KeyboardMap KeyBinds
+    Gamepad Localization CombatCore RouletteSim BalanceTTK Economy
+    RouletteWheel3D CasinoTable SkinEconomy SkinInventory CasinoPerf
+    CasinoBatch HdKit BanyaBatch MoveSolve
+)
+set_tests_properties(${CHIKENGUN_FAST_TESTS} PROPERTIES TIMEOUT 120)
+# У Core теста ещё и рабочий каталог/данные: ставим ОТДЕЛЬНО, иначе
+# WORKING_DIRECTORY применился бы ко всем тестам списка.
 set_tests_properties(CorePhysicsAndAssets PROPERTIES
     WORKING_DIRECTORY "${CMAKE_CURRENT_SOURCE_DIR}"
     ENVIRONMENT "CHIKENGUN_DATA_DIR=${CMAKE_CURRENT_SOURCE_DIR}/Data"
@@ -203,6 +244,8 @@ if(Python3_Interpreter_FOUND)
     add_test(NAME ArenaStatic COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_arena_static.py")
     add_test(NAME UrhoAppleCpuPatch
         COMMAND "${Python3_EXECUTABLE}" "${CMAKE_CURRENT_SOURCE_DIR}/tests/test_urho_apple_cpu_patch.py")
+    set_tests_properties(ChipAtlas PbrParams CasinoUiThrottle CasinoBeauty ArenaStatic
+        UrhoAppleCpuPatch PROPERTIES TIMEOUT 120)
 endif()
 
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
@@ -211,6 +254,7 @@ if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     target_include_directories(test_sdl_policy PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/tests/fake")
     target_compile_options(test_sdl_policy PRIVATE -O2 -Wall -Wextra -UNDEBUG)
     add_test(NAME SDLStartupPolicy COMMAND test_sdl_policy)
+    set_tests_properties(SDLStartupPolicy PROPERTIES TIMEOUT 60)
 
     find_program(BASH_EXECUTABLE bash)
     if(BASH_EXECUTABLE)

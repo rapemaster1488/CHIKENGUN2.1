@@ -113,6 +113,9 @@
 #include "CasinoAnim2.h"
 #include "CasinoCinematic.h"
 #include "KeyboardMap.h"
+#include "KeyBinds.h"
+#include "Gamepad.h"
+#include "Loc.h"        // локализация UI (Data/StringsEnRu.json)    // геймпад: оси/курок -> намерение игрока   // переназначение управления (строки «Управление» в настройках)
 #include "RouletteWheel3D.h"
 #include "CasinoTable.h"
 // Политика качества казино: что снимать при нехватке FPS и в каком порядке.
@@ -220,6 +223,14 @@ inline bool RenderPathHasTag(const RenderPath* rp, const String& tag) {
 // Константы и настройки игры
 // ============================================================================
 
+// Версия клиента: одна точка правды для заголовка окна, лога и экрана «О игре».
+// Держим в согласии с project(... VERSION ...) в CMakeLists.txt — это проверяет
+// tests/test_core.cpp, чтобы релиз нельзя было собрать с чужим номером.
+#ifndef CHIKENGUN_VERSION
+#define CHIKENGUN_VERSION "2.5.6"
+#endif
+#define CHIKENGUN_VERSION_STR CHIKENGUN_VERSION
+
 namespace GameConstants {
     // Настройки игрока
     constexpr float PLAYER_HEIGHT = 1.7f;         // стоя
@@ -246,6 +257,9 @@ namespace GameConstants {
     constexpr float LAND_DUCK_RECOVERY = 7.0f;    // скорость восстановления после просадки
     constexpr float FALL_CAM_TILT = 3.0f;         // лёгкий наклон камеры при падении (град/сек скорости)
     constexpr float CAMERA_SHAKE_DECAY = 6.0f;    // затухание тряски от взрывов
+    // Интервал отложенной записи settings.ini: чаще незачем, реже — риск
+    // потерять прогресс при аварийном завершении.
+    constexpr float SETTINGS_FLUSH_INTERVAL = 5.0f;
 
     // Тени солнца (4 каскада). Каскады/наклон/отступ заданы ОДИН раз, чтобы
     // CreateLighting() и ApplyGraphicsSettings() не расходились.
@@ -734,7 +748,7 @@ private:
     int menuSel_ = 0;               // 0 тир, 1 арена, 2 баня, 3 рулетка, 4 миниигры, 5 настройки, 6 выход
     bool inSettings_ = false;
     int settingsSel_ = 0;
-    static constexpr int SETTINGS_ROW_COUNT = 15;
+    static constexpr int SETTINGS_ROW_COUNT = 22;   // 14 настроек + 1 язык + 6 привязок + «Готово»
     int gfxQualityIdx_ = 2;         // 0=НИЗКИЙ 1=СРЕДНИЙ 2=ВЫСОКИЙ PBR (быстрый 4K баланс) 3=4K УЛЬТРА
 
     // ── Авто-детект железа (см. src/PerfTier.h) ─────────────────────────────
@@ -743,6 +757,14 @@ private:
     int   gpuTier_ = Perf::TIER_UNKNOWN;
     String gpuRendererName_;                 // сырая строка GL_RENDERER для F3
     bool  settingsFileHasGfx_ = false;       // в settings.ini была секция graphics
+    // ── Долговечность прогресса и диагностика (см. docs/AUDIT-PRODUCT-2026-12-03.md) ──
+    // Запись настроек на каждое мелкое событие (F8, достижение, покупка) давала
+    // рывок кадров; вместо этого копим пометку и пишем раз в 5 секунд и при выходе.
+    bool  settingsDirty_ = false;
+    float settingsFlushTimer_ = 0.0f;
+    bool  settingsFlushedOnExit_ = false;   // Stop() уже сохранил — повторно не пишем
+    bool  settingsRecovered_ = false;       // битый settings.ini отложен в сторону при старте
+    String recoveredSettingsPath_;
     int gfxResIdx_ = 0;             // 0=АВТО(МОНИТОР) 1=3840x2160(4K) 2=2560x1440(2K) 3=1920x1080 4=1280x720
     int gfxDisplayMode_ = 0;        // 0=ОКНО 1=БЕЗ РАМКИ 2=ПОЛНЫЙ ЭКРАН
     int gfxMonitorIdx_ = 0;         // выбранный монитор (для систем с 2+ мониторами)
@@ -1297,11 +1319,40 @@ private:
     Vector<FeedEntry> killFeed_;
     float arenaTime_ = 0.0f;      // время, прожитое в арене (статистика)
     int mouseSensIdx_ = 1;        // 0 — низкая, 1 — обычная, 2 — высокая
+    int locLanguage_ = 0;         // Loc::Lang: 0 русский, 1 english, 2 deutsch, 3 latviešu
+
+    // ── Переназначение управления ───────────────────────────────────────────
+    // Канонические клавиши (ASCII, как SDLK_*) хранятся в KeyBinds.h; здесь —
+    // состояние диалога «нажмите новую клавишу».
+    Binds::Binding keyBinds_ = Binds::Defaults();
+    bool awaitingKeyBind_ = false;     // ждём нажатия для строки settingsSel_
+    String keyBindMessage_;            // «W уже занята: Назад» и подобное
+
+    // ── Геймпад (src/Gamepad.h) ─────────────────────────────────────────────
+    // Urho3D отдаёт оси уже в -1..1, поэтому адаптер в RawInput тривиален,
+    // а вся логика (зона, курок, присед) живёт в тестируемом модуле.
+    Pad::Intent padIntent_;
+    bool padConnected_ = false;
+    Pad::Device inputDevice_ = Pad::DEVICE_KEYBOARD_MOUSE;
+    static constexpr float PAD_AIM_SPEED = 150.0f;   // град/сек на полный наклон стика
+
+    // ── Локализация (src/Loc.h) ─────────────────────────────────────────────
+    // Таблицы Data/Strings*.json существовали давно, но код не читал их ни разу.
+    Loc::Catalog locCatalog_;
+    Loc::Lang locLang_ = Loc::LANG_RU;
+    // Перевод по ключу; если в каталоге нет — отдаём переданный русский текст,
+    // чтобы новый код не ломался из-за ещё не добавленной строки.
+    String Tr(const char* key, const char* fallbackRu) const {
+        const std::string translated = locCatalog_.Translate(key, locLang_);
+        if (translated.empty() || translated == key) return String(fallbackRu);
+        return String(translated.c_str());
+    }
 
     // Справка по управлению (F1). При первом старте показывается автоматически.
     SharedPtr<UIElement> helpPanel_;
     bool helpOpen_ = false;
     bool helpShownOnce_ = false;   // подсказка по управлению: прячется вместе с HUD
+    bool firstRunIntro_ = false;   // показать экран «с чего начать» на первом старте
     
     // Ресурсы
     Model* boxModel_ = nullptr;
@@ -1671,7 +1722,54 @@ public:
             engineParameters_[EP_RESOURCE_PREFIX_PATHS] = prefixes;
         }
 
-        engineParameters_[EP_WINDOW_TITLE] = "CHIKENGUN 2.5 — ПЕРО СУДЬБЫ (4K ULTRA)";
+        // Лог-файл рядом с настройками: без него «игра не запустилась» невозможно
+        // разобрать — на двойном клике по иконке stderr никто не видит.
+        // Путь вычисляем здесь (FileSystem ещё доступен), а движок пишет сам.
+        if (!engineParameters_.Contains(EP_LOG_NAME)) {
+            if (auto* fsLog = GetSubsystem<FileSystem>()) {
+                String logDir = fsLog->GetAppPreferencesDir("CHIKENGUN", "CHIKENGUN2.1");
+                if (!logDir.Empty()) {
+                    if (!fsLog->DirExists(logDir)) fsLog->CreateDir(logDir);
+                    engineParameters_[EP_LOG_NAME] = AddTrailingSlash(logDir) + "chikengun.log";
+                }
+            }
+            if (!engineParameters_.Contains(EP_LOG_NAME))
+                engineParameters_[EP_LOG_NAME] = "chikengun.log";
+        }
+        if (!engineParameters_.Contains(EP_LOG_LEVEL)) engineParameters_[EP_LOG_LEVEL] = LOG_INFO;
+
+        // ── Диагностика до создания окна ────────────────────────────────────
+        // На Windows/macOS не было аналога --diagnose-sdl: при проблеме с
+        // драйвером игрок видел «окно не открылось» и ничего больше. Теперь
+        // выбранный видеодрайвер и версия ОС попадают в лог на любой платформе.
+        // CHIKENGUN_SDL_VIDEO=offscreen|dummy|x11|windows позволяет проверить
+        // систему без монитора, не пересобирая клиент.
+        {
+            const char* videoDriver = std::getenv("CHIKENGUN_SDL_VIDEO");
+            if (videoDriver && videoDriver[0] != '\0') {
+#if defined(_WIN32)
+                _putenv_s("SDL_VIDEODRIVER", videoDriver);
+#else
+                setenv("SDL_VIDEODRIVER", videoDriver, 1);
+#endif
+                Log::WriteRaw(String("[CHIKENGUN] видеодрайвер задан вручную: ") + videoDriver + "\n");
+            }
+            Log::WriteRaw(String("[CHIKENGUN] ОС: ") + "платформа " +
+                          #if defined(_WIN32)
+                          "Windows"
+                          #elif defined(__APPLE__)
+                          "macOS"
+                          #else
+                          "Linux"
+                          #endif
+                          + ", драйвер SDL: " + (videoDriver && videoDriver[0] ? videoDriver : "авто") + "\n");
+        }
+
+        // Иконка окна: без неё на панели задач висит стандартная иконка Urho3D.
+        engineParameters_[EP_WINDOW_ICON] = "Textures/SplashGlow.png";
+        // Версия видна и в заголовке окна, и в логе: по скриншоту понятно, чья сборка.
+        engineParameters_[EP_WINDOW_TITLE] =
+            String("CHIKENGUN ") + CHIKENGUN_VERSION + " — ПЕРО СУДЬБЫ (4K ULTRA)";
         // Отключаем EP_HIGH_DPI и resizable для borderless/fullscreen: на системах
         // с 2+ мониторами разного масштаба HighDPI+resizable рвёт геометрию окна и ломает мышь.
         engineParameters_[EP_HIGH_DPI] = false;
@@ -1788,6 +1886,9 @@ public:
         // Инициализация случайных чисел
         casinoRng_.Seed(Casino::EntropySeed());
         g_gameRng.Seed(Casino::EntropySeed());
+
+        LogStartupEnvironment();
+        LoadLocalization();
 
         // Фикс "Failed to add resource path 'Data'/'CoreData'".
         // Application уже добавил абсолютный путь Data/ (от exeDir или cwd).
@@ -2027,11 +2128,30 @@ private:
         }
     }
 
-    void Stop() override {
-        // Сохраняем прогресс даже при обычном закрытии окна, а не только
-        // после GAME OVER/изменения меню. SaveSettingsFile() сам выбирает
-        // пользовательскую директорию и atomic fallback.
+    // Единственная точка «поставить пометку, что состояние изменилось».
+    // Пишем не сразу: запись = XMLFile + инвентарь + temp + rename, и делать её
+    // на каждую покупку/достижение/F8 означало рывок кадра.
+    void MarkSettingsDirty() { settingsDirty_ = true; }
+
+    // Периодический flush из HandleUpdate: не чаще раза в settingsFlushInterval_.
+    void FlushSettingsIfNeeded(float timeStep, bool force = false) {
+        if (!settingsDirty_) return;
+        settingsFlushTimer_ += timeStep;
+        if (!force && settingsFlushTimer_ < GameConstants::SETTINGS_FLUSH_INTERVAL) return;
+        settingsFlushTimer_ = 0.0f;
+        settingsDirty_ = false;
         SaveSettingsFile();
+    }
+
+    void Stop() override {
+        // Прогресс сохраняется и при обычном закрытии окна (крестик WM),
+        // а не только после GAME OVER/изменения меню. Пишем здесь напрямую:
+        // Update() к этому моменту уже не вызывается, откладывать некуда.
+        if (!settingsFlushedOnExit_) {
+            settingsFlushedOnExit_ = true;
+            settingsDirty_ = false;
+            SaveSettingsFile();
+        }
         if (musicSource_) musicSource_->Stop();
         Application::Stop();
     }
@@ -3844,7 +3964,7 @@ private:
         SyncPbrLightScale();
         PlayUISound();
         ShowMessage(String("Атмосфера 4K [F8]: ") + kAtmNames[atmosphereIdx_]);
-        SaveSettingsFile();
+        MarkSettingsDirty();
     }
 
     // Единая настройка теней солнца. Вызывается из CreateLighting() и при смене
@@ -5051,7 +5171,7 @@ private:
         achievementsMask_ |= (1 << bitIdx);
         player_.score_ += 250;
         credits_ += 50;
-        SaveSettingsFile();
+        MarkSettingsDirty();
         UpdateScoreDisplay();
         PushKillFeed("◆ ДОСТИЖЕНИЕ: " + title);
         if (soundSource_ && achievementSound_) {
@@ -6161,7 +6281,7 @@ private:
         if (WindowMonitor::Query(display) && display.count > 1) {
             if (display.current >= 0 && display.current != gfxMonitorIdx_) {
                 gfxMonitorIdx_ = display.current;
-                SaveSettingsFile();
+                MarkSettingsDirty();
             }
         }
     }
@@ -6201,12 +6321,98 @@ private:
         SubscribeToEvent(E_MOUSEBUTTONUP, URHO3D_HANDLER(MyApp, HandleMouseButtonUp));
         SubscribeToEvent(E_INPUTFOCUS, URHO3D_HANDLER(MyApp, HandleInputFocus));
         SubscribeToEvent(E_SCREENMODE, URHO3D_HANDLER(MyApp, HandleScreenMode));
+        // Крестик окна / Alt+F4: сохраняем прогресс ДО выхода, а не только в Stop().
+        SubscribeToEvent(E_EXITREQUESTED, URHO3D_HANDLER(MyApp, HandleExitRequested));
+    }
+
+    // Закрытие окна. Stop() сохранит ещё раз, но он может не успеть, если процесс
+    // завершится жёстко (полный экран + WM). Здесь запись гарантирована, пока
+    // приложение живо, и в лог попадает понятная причина выхода.
+    void HandleExitRequested(StringHash eventType, VariantMap& eventData) {
+        (void)eventType; (void)eventData;
+        if (!settingsFlushedOnExit_) {
+            settingsFlushedOnExit_ = true;
+            settingsDirty_ = false;
+            SaveSettingsFile();
+            Log::WriteRaw("[CHIKENGUN] выход по запросу окна — прогресс сохранён\n");
+        }
     }
 
     // =========================================================================
     // Обработчики событий
     // =========================================================================
     
+    // =========================================================================
+    // Геймпад. До этого модуля игра не подписывалась ни на одно событие джойстика,
+    // поэтому Steam Deck и «диванный» ПК оставались без управления.
+    // Оси читаем опросом каждый кадр: Urho3D 1.9 отдаёт их через JoystickState
+    // в диапазоне -1..1, а раскладку/зону считает тестируемый src/Gamepad.h.
+    // =========================================================================
+    void PollGamepad(float dt) {
+        auto* input = GetSubsystem<Input>();
+        padIntent_ = Pad::Intent();
+        if (!input || input->GetNumJoysticks() <= 0) {
+            padConnected_ = false;
+            return;
+        }
+        auto* joy = input->GetJoystickByIndex(0);
+        if (!joy) { padConnected_ = false; return; }
+        padConnected_ = true;
+
+        Pad::RawInput raw;
+        // Порядок осей одинаков для стандартного маппинга SDL2 (GameController):
+        // 0 — LX, 1 — LY, 2 — RX, 3 — RY, 4 — LT, 5 — RT.
+        // У «сырого» джойстика ±1 уже нормализован движком, поэтому пересчёт в
+        // SDL-диапазон не нужен: передаём через множитель 32767.
+        const auto axis = [joy](int i) -> int {
+            if (i >= joy->GetNumAxes()) return 0;
+            return (int)(joy->GetAxisPosition(i) * 32767.0f);
+        };
+        raw.lx = axis(0);
+        raw.ly = axis(1);
+        raw.rx = axis(2);
+        raw.ry = axis(3);
+        raw.lt = joy->GetNumAxes() > 4 ? axis(4) : -32768;
+        raw.rt = joy->GetNumAxes() > 5 ? axis(5) : -32768;
+
+        // Кнопки дублируют аналог там, где он не гарантирован: на части геймпадов
+        // без контроллерного маппинга триггеры приходят как кнопки.
+        const bool btnA     = joy->GetButtonDown(0);
+        const bool btnB     = joy->GetButtonDown(1);
+        const bool btnX     = joy->GetButtonDown(2);
+        const bool btnY     = joy->GetButtonDown(3);
+        const bool btnShoot = joy->GetButtonDown(5) || joy->GetButtonDown(7) || joy->GetButtonDown(9);
+        if (btnShoot && padIntent_.fire < Pad::TRIGGER_THRESHOLD) raw.rt = 32767;
+        if (btnX) raw.lt = 32767;
+        padIntent_ = Pad::Map(raw);
+
+        if (!padIntent_.active && !btnA && !btnB && !btnX && !btnY) return;
+        // Переключаем подсказки на геймпад только по реальному вводу, а не по
+        // факту подключения: игрок может держать контроллер разряженным.
+        inputDevice_ = Pad::DEVICE_GAMEPAD;
+
+        // Прицел: скорость в град/сек, чтобы не зависеть от FPS. Только в бою.
+        const bool canControl = !inMenu_ && !gameOver_ && !paused_ && !casinoOpen_ &&
+                                !arcadeOpen_ && !helpOpen_ && !armoryOpen_ &&
+                                !perkShopOpen_ && !photoMode_ && !isMouseVisible_;
+        if (!canControl) return;
+        yaw_ += padIntent_.aimX * PAD_AIM_SPEED * dt;
+        pitch_ += padIntent_.aimY * PAD_AIM_SPEED * dt;
+        pitch_ = Clamp(pitch_, -GameConstants::MAX_PITCH, GameConstants::MAX_PITCH);
+
+        // Огонь: аналоговый курок или кнопка. TryFire сам уважает fireTimer_,
+        // поэтому опрос каждый кадр не даёт автоматческого «спама» патронов.
+        if (padIntent_.fire >= Pad::TRIGGER_THRESHOLD) TryFire();
+        // Перезарядка и прыжок — по кнопкам, чтобы не занимать стики.
+        if (btnB && !weapon_.isReloading_) StartReload();
+        if (btnA) RequestJumpFromGamepad();
+    }
+
+    void RequestJumpFromGamepad() {
+        if (gameOver_ || inMenu_ || isCrouching_) return;
+        if (jumpBufferTimer_ <= 0.0f) jumpBufferTimer_ = GameConstants::JUMP_BUFFER_TIME;
+    }
+
     void HandleUpdate(StringHash eventType, VariantMap& eventData) {
         using namespace Update;
         (void)eventType;
@@ -6214,6 +6420,12 @@ private:
         float dt = eventData[P_TIMESTEP].GetFloat();
         if (dt > 0.1f) dt = 0.1f;
         timeAcc_ += dt;
+
+        // Отложенная запись прогресса: пометки ставит игровой код, файл пишем
+        // пачкой, а не в момент покупки/достижения.
+        FlushSettingsIfNeeded(dt);
+
+        PollGamepad(dt);
 
         // Пошаговая 4K-загрузка игры с живой отрисовкой прогресс-бара на GPU
         if (loadingScreenActive_) {
@@ -6587,18 +6799,34 @@ private:
         pitch_ = Clamp(pitch_, -GameConstants::MAX_PITCH, GameConstants::MAX_PITCH);
     }
 
+    // Скриншоты пишем в пользовательскую папку, а не в ProgramDir(): при установке
+    // в /usr, /opt или Program Files запись молча проваливалась. Имя с датой,
+    // чтобы файлы сортировались по времени в любом файловом менеджере.
     void Save4KScreenshot() {
         auto* gfx = GetSubsystem<Graphics>();
         auto* fs  = GetSubsystem<FileSystem>();
         if (!gfx || !fs) return;
-        String dir = fs->GetProgramDir() + "Screenshots/";
-        if (!fs->DirExists(dir)) fs->CreateDir(dir);
-        Image img(context_);
-        if (gfx->TakeScreenShot(img)) {
-            String path = dir + "chikengun_4k_" + String((int)(timeAcc_ * 100.0f)) + ".png";
-            if (img.SavePNG(path))
-                ShowMessage("4K скриншот сохранён: Screenshots/chikengun_4k_" + String((int)(timeAcc_ * 100.0f)) + ".png");
+        String dir = AddTrailingSlash(fs->GetAppPreferencesDir("CHIKENGUN", "CHIKENGUN2.1")) + "Screenshots";
+        if (dir == "." + String("/Screenshots")) dir = "Screenshots";
+        if (!fs->DirExists(dir) && !fs->CreateDir(dir)) {
+            // Крайний случай (read-only профиль): не оставляем игрока без скриншота.
+            dir = fs->GetProgramDir() + "Screenshots";
+            if (!fs->DirExists(dir)) fs->CreateDir(dir);
         }
+        Image img(context_);
+        if (!gfx->TakeScreenShot(img)) {
+            ShowMessage("Не удалось снять скриншот (нет доступа к кадру)");
+            return;
+        }
+        char stamp[32] = {};
+        const time_t now = time(nullptr);
+        if (now == (time_t)-1 || !std::strftime(stamp, sizeof(stamp), "%Y-%m-%d_%H-%M-%S", std::localtime(&now)))
+            std::snprintf(stamp, sizeof(stamp), "%d", (int)(timeAcc_ * 100.0f));
+        const String path = AddTrailingSlash(dir) + String("chikengun_") + stamp + ".png";
+        if (img.SavePNG(path))
+            ShowMessage(String("Скриншот сохранён: ") + path);
+        else
+            ShowMessage(String("Не удалось сохранить скриншот в ") + dir);
     }
     
     void HandleKeyDown(StringHash eventType, VariantMap& eventData) {
@@ -6638,7 +6866,7 @@ private:
         if (key == KEY_F7) {
             adaptiveQuality_ = !adaptiveQuality_;
             if (adaptiveQuality_) adaptiveTier_ = 0;
-            SaveSettingsFile();
+            MarkSettingsDirty();
             PlayUISound();
             ShowMessage(adaptiveQuality_ ? "Адаптивное качество [F7]: ВКЛ (авто-подстройка под FPS)"
                                          : "Адаптивное качество [F7]: ВЫКЛ (фиксированные настройки)");
@@ -6668,7 +6896,7 @@ private:
             gfxQualityIdx_ = (gfxQualityIdx_ + 1) % 4;
             ApplyQualityPresetDefaults();
             ApplyGraphicsSettings();
-            SaveSettingsFile();
+            MarkSettingsDirty();
             PlayUISound();
             ShowMessage(String("Пресет графики [F9]: ") + qNames[gfxQualityIdx_]);
             return;
@@ -6706,7 +6934,7 @@ private:
             gfxWindowStripe_ = -1;   // нормальный мультимонитор — половин нет
             gfxMonitorIdx_ = MonitorLayout::CycleMonitor(gfxMonitorIdx_, count, 1);
             ApplyDisplayMode();
-            SaveSettingsFile();
+            MarkSettingsDirty();
             PlayUISound();
             ShowMessage(count > 1
                 ? String("Монитор [F10]: ") + String(gfxMonitorIdx_ + 1) + "/" + String(count)
@@ -6721,7 +6949,7 @@ private:
             if (gfxDisplayMode_ == 2) gfxDisplayMode_ = 0;
             else gfxDisplayMode_ = (gfxDisplayMode_ == 0) ? 1 : 0;
             ApplyDisplayMode();
-            SaveSettingsFile();
+            MarkSettingsDirty();
             PlayUISound();
             ShowMessage(gfxDisplayMode_ == 1
                         ? "Режим экрана [F11]: БЕЗ РАМКИ на выбранном мониторе"
@@ -6801,11 +7029,47 @@ private:
             RestoreMenuCursorOnce();
             if (inSettings_) {
                 const int kRows = SETTINGS_ROW_COUNT;
+                // Режим «нажмите новую клавишу»: следующее нажатие — это и есть
+                // ответ. ESC отменяет, занятые клавиши (меню/уже назначенные)
+                // отклоняются с объяснением, а не молча.
+                if (awaitingKeyBind_) {
+                    const int action = settingsSel_ - 14;   // строки 14..19 — привязки
+                    if (key == KEY_ESCAPE) {
+                        awaitingKeyBind_ = false;
+                        keyBindMessage_ = "Назначение отменено";
+                    } else if (action >= 0 && action < Binds::ACT_ACTION_COUNT) {
+                        if (!Binds::IsAssignable(key)) {
+                            keyBindMessage_ = String(Binds::KeyName(key)) + " занята меню — выберите другую";
+                        } else if (const int clash = Binds::ConflictWith(keyBinds_, action, key); clash >= 0) {
+                            keyBindMessage_ = String(Binds::KeyName(key)) + " уже назначена на «" + Binds::ActionName(clash) + "»";
+                        } else {
+                            *Binds::Field(keyBinds_, action) = key;
+                            awaitingKeyBind_ = false;
+                            keyBindMessage_ = String("Готово: ") + Binds::ActionName(action) + " → " + Binds::KeyName(key);
+                            MarkSettingsDirty();
+                        }
+                    } else {
+                        awaitingKeyBind_ = false;
+                    }
+                    PlayUISound();
+                    UpdateSettingsDisplay();
+                    return;
+                }
                 if (key == KEY_UP || key == KEY_W) { settingsSel_ = (settingsSel_ + kRows - 1) % kRows; PlayUISound(); UpdateSettingsDisplay(); }
                 else if (key == KEY_DOWN || key == KEY_S) { settingsSel_ = (settingsSel_ + 1) % kRows; PlayUISound(); UpdateSettingsDisplay(); }
-                else if (key == KEY_LEFT || key == KEY_A) { ChangeSetting(-1); }
+                else if (key == KEY_LEFT || key == KEY_A) { if (settingsSel_ < 14) ChangeSetting(-1); }
                 else if (key == KEY_RIGHT || key == KEY_D) { ChangeSetting(1); }
-                else if (key == KEY_RETURN || key == KEY_SPACE) { if (settingsSel_ == kRows - 1) ShowSettings(false); else ChangeSetting(1); }
+                else if (key == KEY_RETURN || key == KEY_SPACE) {
+                    if (settingsSel_ == kRows - 1) { ShowSettings(false); }
+                    else if (settingsSel_ >= 14 && settingsSel_ < 14 + Binds::ACT_ACTION_COUNT) {
+                        // Строка привязки: не «переключить значение», а ждать клавишу.
+                        awaitingKeyBind_ = true;
+                        keyBindMessage_ = String("Нажмите клавишу для «") + Binds::ActionName(settingsSel_ - 14) + "» (ESC — отмена)";
+                        PlayUISound();
+                        UpdateSettingsDisplay();
+                    }
+                    else ChangeSetting(1);
+                }
                 else if (key == KEY_ESCAPE) { ShowSettings(false); }
                 return;
             }
@@ -6966,7 +7230,9 @@ private:
             return;
         }
 
-        if (key == KEY_R && !inMenu_ && !weapon_.isReloading_) {
+        // Перезарядка: клавиша из настроек (по умолчанию R). Сравниваем
+        // канонический код, поэтому перепривязка работает и на другой раскладке.
+        if (key == keyBinds_.reload && !inMenu_ && !weapon_.isReloading_) {
             StartReload();
         }
         
@@ -7121,10 +7387,14 @@ private:
         Vector3 forward = yawRot * Vector3(0.0f, 0.0f, 1.0f);
         Vector3 right   = yawRot * Vector3(1.0f, 0.0f, 0.0f);
         Vector3 dir = Vector3::ZERO;
-        if (KeyHeld(input, 'w')) dir += forward;
-        if (KeyHeld(input, 's')) dir -= forward;
-        if (KeyHeld(input, 'd')) dir += right;
-        if (KeyHeld(input, 'a')) dir -= right;
+        // Привязки из настроек (src/KeyBinds.h): игрок мог переназначить WASD.
+        if (KeyHeld(input, keyBinds_.forward)) dir += forward;
+        if (KeyHeld(input, keyBinds_.back))    dir -= forward;
+        if (KeyHeld(input, keyBinds_.right))   dir += right;
+        if (KeyHeld(input, keyBinds_.left))    dir -= right;
+        // Стик добавляется к клавиатуре, а не заменяет её: игрок может держать
+        // мышь и контроллер одновременно, и никто из них не «залипает».
+        dir += forward * padIntent_.moveY + right * padIntent_.moveX;
         if (dir.LengthSquared() < 0.01f) dir = forward;
         dir.Normalize();
 
@@ -7779,13 +8049,17 @@ private:
         Vector3 right = yawRot * Vector3(1.0f, 0.0f, 0.0f);
 
         Vector3 wishDir = Vector3::ZERO;
-        if (KeyHeld(input, 'w')) wishDir += forward;
-        if (KeyHeld(input, 's')) wishDir -= forward;
-        if (KeyHeld(input, 'd')) wishDir += right;
-        if (KeyHeld(input, 'a')) wishDir -= right;
+        // Привязки из настроек (src/KeyBinds.h): игрок мог переназначить WASD.
+        if (KeyHeld(input, keyBinds_.forward)) wishDir += forward;
+        if (KeyHeld(input, keyBinds_.back))    wishDir -= forward;
+        if (KeyHeld(input, keyBinds_.right))   wishDir += right;
+        if (KeyHeld(input, keyBinds_.left))    wishDir -= right;
+        // Левый стик геймпада: та же нормализация ниже, поэтому диагональ не быстрее.
+        wishDir += forward * padIntent_.moveY + right * padIntent_.moveX;
         if (wishDir.LengthSquared() > 0.0f) wishDir.Normalize();
 
-        bool wantCrouch = input->GetKeyDown(KEY_LCTRL) || input->GetKeyDown(KEY_RCTRL) || KeyHeld(input, 'c');
+        bool wantCrouch = input->GetKeyDown(KEY_LCTRL) || input->GetKeyDown(KEY_RCTRL) || KeyHeld(input, 'c') ||
+                          padIntent_.crouch;   // LT геймпада (src/Gamepad.h)
         if (!wantCrouch && isCrouching_ && HeadBlocked(feetPos)) {
             wantCrouch = true;
         }
@@ -7851,7 +8125,7 @@ private:
         else coyoteTimer_ -= dt;
         if (jumpBufferTimer_ > 0.0f) jumpBufferTimer_ -= dt;
 
-        bool wantJump = KeyHeld(input, ' ');
+        bool wantJump = KeyHeld(input, keyBinds_.jump);
         if (wantJump && jumpBufferTimer_ <= 0.0f) jumpBufferTimer_ = GameConstants::JUMP_BUFFER_TIME;
 
         if (jumpBufferTimer_ > 0.0f && coyoteTimer_ > 0.0f) {
@@ -9695,7 +9969,7 @@ private:
         AddCameraShake(0.5f);
         if (player_.score_ > highScore_) {
             highScore_ = player_.score_;
-            SaveSettingsFile();
+            MarkSettingsDirty();
         }
         lastGameOverStats_ =
             String("СЧЁТ: ") + String(player_.score_) + "   |   ВОЛНА: " + String(waveNum_) + "\n" +
@@ -9785,7 +10059,7 @@ private:
         skinShopOpen_ = false;
         skinShop_->Show(false);
         ApplyEquippedSkin();
-        SaveSettingsFile();
+        MarkSettingsDirty();
         SyncMouseLock();
         PlayUISound();
     }
@@ -9984,14 +10258,113 @@ private:
         return fs ? (fs->GetProgramDir() + "settings.ini") : String("settings.ini");
     }
 
+    String SettingsDir() const {
+        auto* fs = GetSubsystem<FileSystem>();
+        if (!fs) return String(".");
+        // Не пишем рядом с бинарником: /usr/bin и Program Files часто read-only.
+        String dir = fs->GetAppPreferencesDir("CHIKENGUN", "CHIKENGUN2.1");
+        return dir.Empty() ? String(".") : dir;
+    }
+
     String SettingsPath() const {
         auto* fs = GetSubsystem<FileSystem>();
         if (!fs) return String("settings.ini");
-        // Не пишем рядом с бинарником: /usr/bin и Program Files часто read-only.
         // Старый путь остаётся в LegacySettingsPath() для бесшовной миграции.
         String dir = fs->GetAppPreferencesDir("CHIKENGUN", "CHIKENGUN2.1");
         if (dir.Empty()) return LegacySettingsPath();
         return AddTrailingSlash(dir) + "settings.ini";
+    }
+
+    // Повреждённый settings.ini переименовываем рядом (settings.ini.bad-<время>).
+    // Игрок не теряет файл (можно прислать разработчику), но и не упирается в него
+    // на каждом запуске: дальше игра стартует с дефолтов и пишет их заново.
+    void QuarantineBrokenSettings(const String& path) {
+        auto* fs = GetSubsystem<FileSystem>();
+        if (!fs || path.Empty() || !fs->FileExists(path)) return;
+        const char* stamp = "bad";
+        char buffer[32] = {};
+        const time_t now = time(nullptr);
+        if (now != (time_t)-1 && std::strftime(buffer, sizeof(buffer), "%Y%m%d-%H%M%S", std::localtime(&now)))
+            stamp = buffer;
+        const String quarantined = path + "." + stamp;
+        if (fs->Rename(path, quarantined)) {
+            settingsRecovered_ = true;
+            recoveredSettingsPath_ = quarantined;
+            Log::WriteRaw(String("[CHIKENGUN] settings.ini повреждён, отложен в ") + quarantined +
+                          " — старт с настройками по умолчанию\n");
+        }
+    }
+
+    // Читаем таблицу строк из Data. Файл маленький и плоский, поэтому разбор
+    // свой (src/Loc.h), без притаскивания JSON-зависимости в игру.
+    // После смены языка статический текст (заголовок меню, подпись под ним)
+    // нужно перерисовать: он создаётся один раз при сборке UI.
+    void RefreshLocalizedStaticTexts() {
+        if (menuTitle_) menuTitle_->SetText(Tr("menu.title", "CHIKENGUN 2.5"));
+        if (menuHint_)
+            menuHint_->SetText(Tr("menu.hint", "WASD — выбор  •  ENTER — подтвердить  •  ESC — выход"));
+        if (mainMenuPanel_) UpdateMainMenuSelection();
+        if (inSettings_) UpdateSettingsDisplay();
+    }
+
+    void LoadLocalization() {
+        auto* cache = GetSubsystem<ResourceCache>();
+        if (!cache) return;
+        // Базовый файл содержит все языки; отдельные StringsDe/StringsLv —
+        // оверлей: их строки дополняют недостающее, но не перетирают базовые.
+        static const char* kFiles[] = {
+            "StringsEnRu.json", "StringsDe.json", "StringsLv.json"
+        };
+        for (const char* fileName : kFiles) {
+            const String path = fileName;
+            SharedPtr<File> file = cache->GetFile(path);
+            if (!file) continue;
+            // В Urho3D 1.9 Deserializer::ReadBuffer() отдаёт Vector<byte>.
+            const Vector<byte> bytes = file->ReadBuffer();
+            std::string text;
+            if (!bytes.Empty())
+                text.assign(reinterpret_cast<const char*>(&bytes[0]), (std::size_t)bytes.Size());
+            if (!locCatalog_.LoadJson(text))
+                Log::WriteRaw(String("[CHIKENGUN] таблица строк ") + path + " не разобрана\n");
+        }
+        if (settingsFileHasGfx_) {
+            // Язык мог быть выбран игроком раньше — уважаем сохранённое значение.
+            locLang_ = (Loc::Lang)Clamp(locLanguage_, 0, (int)Loc::LANG_COUNT - 1);
+        }
+        Log::WriteRaw(String("[CHIKENGUN] язык интерфейса: ") + Loc::LangName(locLang_) +
+                      ", строк в таблице: " + String((int)locCatalog_.Size()) + "\n");
+    }
+
+    // Одна строка окружения в лог: по ней разбираются «не запускается» и просадки
+    // без просьб прислать DxDiag. Пишется уже после поднятия Graphics.
+    void LogStartupEnvironment() {
+        auto* gfx = GetSubsystem<Graphics>();
+        auto* fs  = GetSubsystem<FileSystem>();
+        Log::WriteRaw(String("[CHIKENGUN] версия ") + CHIKENGUN_VERSION_STR + "\n");
+        Log::WriteRaw(String("[CHIKENGUN] настройки: ")
+                      + (fs ? SettingsPath() : String("(нет FileSystem)")) + "\n");
+        Log::WriteRaw(String("[CHIKENGUN] лог: ")
+                      + (fs ? AddTrailingSlash(SettingsDir()) + "chikengun.log" : String("(stderr)")) + "\n");
+        if (!gfx) {
+            Log::WriteRaw("[CHIKENGUN] Graphics недоступен — окно не создано\n");
+            return;
+        }
+        Log::WriteRaw(String("[CHIKENGUN] окно: ") + String(gfx->GetWidth()) + "x" + String(gfx->GetHeight())
+                      + (gfx->GetFullscreen() ? " полный экран" : " оконный")
+                      + ", мониторов: " + String(gfx->GetMonitorCount()) + "\n");
+        // glGetString доступен только при живом GL-контексте, то есть уже после
+        // создания окна — здесь это безопасно (в отличие от конструктора).
+        const String renderer = QueryRendererName();
+        Log::WriteRaw(String("[CHIKENGUN] GPU: ") + (renderer.Empty() ? String("(нет строки GL)") : renderer) + "\n");
+        Log::WriteRaw(String("[CHIKENGUN] пресет: качество ") + String(gfxQualityIdx_)
+                      + ", разрешение " + String(gfxResIdx_)
+                      + ", MSAA " + String(gfxMsaaIdx_)
+                      + ", SSAO " + (gfxSsao_ ? "вкл" : "выкл")
+                      + ", адаптивное качество " + (adaptiveQuality_ ? "вкл" : "выкл") + "\n");
+        Log::WriteRaw(String("[CHIKENGUN] звук: ") + (disableStartupAudio_ ? "выключен (нет устройства)\n" : "включён\n"));
+        if (settingsRecovered_)
+            Log::WriteRaw(String("[CHIKENGUN] ВНИМАНИЕ: settings.ini был повреждён и отложен в ")
+                          + recoveredSettingsPath_ + ", игра стартовала с настройками по умолчанию\n");
     }
 
     void LoadSettingsFile() {
@@ -10010,12 +10383,25 @@ private:
         if (!xml->LoadFile(path)) {
             // Битый пользовательский файл не должен скрывать рабочий legacy-конфиг.
             const String legacyPath = LegacySettingsPath();
-            if (path == legacyPath || !fs->FileExists(legacyPath) || !xml->LoadFile(legacyPath)) return;
+            if (path == legacyPath || !fs->FileExists(legacyPath) || !xml->LoadFile(legacyPath)) {
+                // Ни один файл не читается: старый settings.ini остаётся на месте и
+                // будет ломать каждый следующий запуск. Откладываем его в сторону,
+                // чтобы игрок не остался с «вечными» дефолтами без объяснения.
+                QuarantineBrokenSettings(path);
+                return;
+            }
+            // Пользовательский файл битый, но legacy-копия рабочая: откладываем первый
+            // и продолжаем на втором, иначе каждая правка снова упрётся в мусор.
+            if (path != legacyPath) QuarantineBrokenSettings(path);
             path = legacyPath;
             migrateLegacy = path != preferredPath;
         }
         XMLElement rootEl = xml->GetRoot();
-        if (!rootEl) return;
+        if (!rootEl) {
+            // Файл разобрался, но корня нет — это тоже повреждение.
+            QuarantineBrokenSettings(path);
+            return;
+        }
 
         XMLElement gfx = rootEl.GetChild("graphics");
         if (!gfx) gfx = rootEl;
@@ -10053,6 +10439,16 @@ private:
         fovBase_        = (float)Clamp(XmlGetInt(gfx, "fov", (int)fovBase_), 75, 105);
         mouseSensIdx_   = Clamp(XmlGetInt(gfx, "mouse",       mouseSensIdx_),  0, 2);
         atmosphereIdx_  = Clamp(XmlGetInt(gfx, "atmosphere",  atmosphereIdx_), 0, 3);
+        locLanguage_    = Clamp(XmlGetInt(gfx, "language",    locLanguage_),    0, (int)Loc::LANG_COUNT - 1);
+        // Привязки управления: читаем только валидные коды, иначе остаётся
+        // значение по умолчанию (повреждённый файл не должен «отключать» WASD).
+        for (int i = 0; i < Binds::ACT_ACTION_COUNT; ++i) {
+            int* v = Binds::Field(keyBinds_, i);
+            if (!v) continue;
+            const String attr = "bind_" + String(Binds::ActionName(i));
+            const int saved = XmlGetInt(gfx, attr.CString(), *v);
+            if (Binds::IsAssignable(saved)) *v = saved;
+        }
 
         XMLElement snd = rootEl.GetChild("sound");
         if (!snd) snd = rootEl;
@@ -10061,6 +10457,7 @@ private:
 
         XMLElement prog = rootEl.GetChild("progress");
         if (!prog) prog = rootEl;
+        helpShownOnce_ = XmlGetInt(prog, "helpSeen", helpShownOnce_ ? 1 : 0) != 0;
         if (prog.HasAttribute("highscore"))
             highScore_ = Max(0, XmlGetInt(prog, "highscore", highScore_));
         if (prog.HasAttribute("achievements"))
@@ -10134,11 +10531,19 @@ private:
         XmlSetInt(gfx, "fov",           (int)fovBase_);
         XmlSetInt(gfx, "mouse",         mouseSensIdx_);
         XmlSetInt(gfx, "atmosphere",    atmosphereIdx_);
+        XmlSetInt(gfx, "language",      locLanguage_);
+        // Привязки: отдельным атрибутом на действие, чтобы файл оставался
+        // читаемым и старые версии просто игнорировали незнакомые ключи.
+        for (int i = 0; i < Binds::ACT_ACTION_COUNT; ++i) {
+            const int* v = Binds::Field(keyBinds_, i);
+            if (v) XmlSetInt(gfx, ("bind_" + String(Binds::ActionName(i))).CString(), *v);
+        }
         XMLElement snd = rootEl.CreateChild("sound");
         snd.SetString("sfx", String(sfxVolume_));
         snd.SetString("music", String(musicVolume_));
         XMLElement prog = rootEl.CreateChild("progress");
         XmlSetInt(prog, "highscore",    highScore_);
+        XmlSetInt(prog, "helpSeen",     helpShownOnce_ ? 1 : 0);
         XmlSetInt(prog, "achievements", achievementsMask_);
         XmlSetInt(prog, "banyaSeen",    banyaSim_.lifetime.seenEndingsMask);
         XmlSetInt(prog, "banyaRuns",    banyaSim_.lifetime.runs);
@@ -10646,15 +11051,17 @@ private:
     }
 
     void UpdateMainMenuSelection() {
-        static const char* labels[7] = {
-            "Полигон",
-            "Арена",
-            "Баня",
-            "Казино",
-            "Мини-игры",
-            "Настройки",
-            "ВЫХОД"
+        // Подписи через таблицу строк: ключ + русский текст как фолбэк, чтобы
+        // отсутствующая строка никогда не давала пустой пункт меню.
+        static const char* labelKeys[7] = {
+            "menu.range", "menu.arena", "menu.banya", "menu.casino",
+            "menu.arcade", "menu.settings", "menu.quit"
         };
+        static const char* labelRu[7] = {
+            "Полигон", "Арена", "Баня", "Казино", "Мини-игры", "Настройки", "ВЫХОД"
+        };
+        String labels[7];
+        for (int li = 0; li < 7; ++li) labels[li] = Tr(labelKeys[li], labelRu[li]);
         auto* gfx = GetSubsystem<Graphics>();
         int sw = gfx->GetWidth();
         for (unsigned i = 0; i < (unsigned)mainMenuItems_.Size() && i < 7u; ++i) {
@@ -10746,7 +11153,7 @@ private:
             UpdateSettingsDisplay();
         } else {
             if (settingsPanel_) settingsPanel_->SetVisible(false);
-            SaveSettingsFile();
+            MarkSettingsDirty();
             PlayUISound();
         }
         SyncMouseLock();
@@ -10762,26 +11169,40 @@ private:
         static const char* fpsNames[4]    = { "60 FPS", "120 FPS", "БЕЗ ЛИМИТА", "240 FPS" };
         static const char* sensNames[3]   = { "Низкая", "Обычная", "Высокая" };
 
-        const char* names[SETTINGS_ROW_COUNT] = {
-            "Пресет графики",
-            "Разрешение рендера",
-            "Режим экрана",
-            "Монитор экрана",
-            "Сглаживание MSAA + FXAA",
-            "Карты теней (4 каскада)",
-            "SSAO4K (затенение углов)",
+        // Часть имён — через таблицу строк (ключ есть в Data/StringsEnRu.json),
+        // часть остаётся русской строкой: Tr() вернёт фолбэк, если ключа нет.
+        String namesStorage[SETTINGS_ROW_COUNT] = {
+            Tr("settings.graphics",   "Пресет графики"),
+            Tr("settings.resolution", "Разрешение рендера"),
+            Tr("settings.mode",       "Режим экрана"),
+            Tr("settings.monitor",    "Монитор экрана"),
+            Tr("settings.msaa",       "Сглаживание MSAA + FXAA"),
+            Tr("settings.shadows",    "Карты теней (4 каскада)"),
+            Tr("settings.ssao",       "SSAO4K (затенение углов)"),
             // Раньше эта строка обещала bloom, но он выключен всегда (в своё
             // время «сжёг» комнату казино), и настройка влияла только на
             // тонмаппинг — то есть название врало. Теперь честно.
-            "Тонмаппинг: HDR / SDR",
-            "Резкость CAS 4K Contrast",
-            "Фильтрация 4K текстур",
-            "Лимит кадров / VSync",
-            "Поле зрения камеры (FOV)",
-            "Чувствительность мыши",
-            "Громкость эффектов / музыки",
-            "Готово"
+            Tr("settings.tonemap",  "Тонмаппинг: HDR / SDR"),
+            Tr("settings.sharpen",  "Резкость CAS 4K Contrast"),
+            Tr("settings.filter",   "Фильтрация 4K текстур"),
+            Tr("settings.fps",      "Лимит кадров / VSync"),
+            Tr("settings.fov",      "Поле зрения камеры (FOV)"),
+            Tr("settings.mouse",    "Чувствительность мыши"),
+            Tr("settings.volume",   "Громкость эффектов / музыки"),
+            Tr("menu.language",     "Язык интерфейса (Language)"),
+            // ── Переназначение управления (src/KeyBinds.h) ──
+            Tr("settings.bind.forward", "Управление: Вперёд"),
+            Tr("settings.bind.back",    "Управление: Назад"),
+            Tr("settings.bind.left",    "Управление: Влево"),
+            Tr("settings.bind.right",   "Управление: Вправо"),
+            Tr("settings.bind.jump",    "Управление: Прыжок"),
+            Tr("settings.bind.reload",  "Управление: Перезарядка"),
+            Tr("settings.done",         "Готово")
         };
+        const String* names = namesStorage;
+        static_assert(SETTINGS_ROW_COUNT == 22, "имена строк ниже должны совпадать со счётчиком");
+        static constexpr int kLanguageRow = 14;    // строка выбора языка
+        static constexpr int kFirstBindRow = 15;   // с какой строки начинаются привязки
 
         auto* gfx = GetSubsystem<Graphics>();
         int monCount = gfx ? Max(1, gfx->GetMonitorCount()) : 1;
@@ -10815,7 +11236,23 @@ private:
         vals[11] = String((int)fovBase_) + "°";
         vals[12] = sensNames[Clamp(mouseSensIdx_, 0, 2)];
         vals[13] = "SFX " + String((int)(sfxVolume_ * 100.0f + 0.5f)) + "%  /  МУЗ " + String((int)(musicVolume_ * 100.0f + 0.5f)) + "%";
-        vals[14] = "‹ СОХРАНИТЬ И ВЫЙТИ В МЕНЮ";
+        vals[kLanguageRow] = Loc::LangName((Loc::Lang)Clamp(locLanguage_, 0, (int)Loc::LANG_COUNT - 1));
+        // Строки привязок: клавиша + предупреждение о конфликте рядом, чтобы
+        // игрок не узнал о нём только в бою.
+        for (int i = 0; i < Binds::ACT_ACTION_COUNT; ++i) {
+            const int canonical = *Binds::Field(keyBinds_, i);
+            String bind = Binds::KeyName(canonical);
+            const int clash = Binds::ConflictWith(keyBinds_, i, canonical);
+            if (clash >= 0) bind += String("  ⚠ занята: ") + Binds::ActionName(clash);
+            if (awaitingKeyBind_ && settingsSel_ == kFirstBindRow + i) bind = "НАЖМИТЕ КЛАВИШУ…";
+            vals[kFirstBindRow + i] = bind;
+        }
+        const String readyText = "‹ СОХРАНИТЬ И ВЫЙТИ В МЕНЮ";
+        // Строка с ошибкой назначения клавиши: игрок должен видеть причину
+        // («ESC занят меню», «клавиша уже занята») прямо на панели.
+        vals[SETTINGS_ROW_COUNT - 1] = keyBindMessage_.Empty()
+            ? readyText
+            : String("⚠ ") + keyBindMessage_ + "  |  " + readyText;
 
         for (unsigned i = 0; i < (unsigned)settingsItems_.Size() && i < (unsigned)SETTINGS_ROW_COUNT; ++i) {
             bool sel = ((int)i == settingsSel_);
@@ -10829,6 +11266,17 @@ private:
 
     void ChangeSetting(int delta) {
         bool displayChanged = false;
+        // Строка языка: переключение вперёд/назад по кругу, сразу с записью
+        // выбора (сам текст перерисуется при следующем UpdateSettingsDisplay).
+        if (settingsSel_ == 14 /* строка языка */) {
+            const int count = (int)Loc::LANG_COUNT;
+            locLanguage_ = ((locLanguage_ + (delta >= 0 ? 1 : count - 1)) % count + count) % count;
+            locLang_ = (Loc::Lang)locLanguage_;
+            MarkSettingsDirty();
+            RefreshLocalizedStaticTexts();
+            PlayUISound();
+            return;
+        }
         auto* gfx = GetSubsystem<Graphics>();
         int monCount = gfx ? Max(1, gfx->GetMonitorCount()) : 1;
         switch (settingsSel_) {
@@ -10996,8 +11444,15 @@ private:
         ShowMainMenu(false);
         TriggerMissionDeploy(mode);
 
-        if (!helpShownOnce_) {
+        // Первый запуск: 12 стволов, 8 гаджетов, 6 мини-игр и казино сваливаются
+        // сразу, поэтому вместо пустого экрана показываем справку по управлению
+        // один раз. helpShownOnce_ сохраняется вместе с настройками.
+        if (!helpShownOnce_ && !firstRunIntro_) {
+            firstRunIntro_ = true;
             helpShownOnce_ = true;
+            MarkSettingsDirty();
+            ToggleHelp();
+            ShowMessage("Первый запуск: WASD — движение, ЛКМ — огонь, F1 — вся справка");
         }
     }
 
@@ -11137,7 +11592,7 @@ private:
         casinoBalance_ = Economy::Credit(casinoBalance_, amount);
         econDailyDay_ = today;
         econDailyStreak_ = streak;
-        SaveSettingsFile();
+        MarkSettingsDirty();
         ShowMessage("Ежедневный бонус +" + String(amount) + " ¤  •  серия " + String(streak) + " дн.");
     }
 
@@ -11168,7 +11623,7 @@ private:
         }
         casinoBalance_ = Economy::Credit(casinoBalance_, amount);
         econRescueDay_ = today;
-        SaveSettingsFile();
+        MarkSettingsDirty();
         return true;
     }
 
@@ -12685,7 +13140,7 @@ private:
         casinoResultFlash_ = 2.6f;
         CasinoOutcome(blackjackBet_, payout, Casino::IsBlackjack(blackjackPlayer_, blackjackP_));
         PlayCasinoSound(payout > blackjackBet_ ? casinoJackpotSound_ : casinoChipSound_, 0.65f);
-        SaveSettingsFile();
+        MarkSettingsDirty();
         RefreshBlackjack();
     }
 
@@ -14982,7 +15437,7 @@ private:
         casinoOpen_ = false;
         casinoDisclaimerVisible_ = false;
         if (casinoPanel_) casinoPanel_->SetVisible(false);
-        SaveSettingsFile();
+        MarkSettingsDirty();
         if (casinoFromMenu_) {
             ShowMainMenu(true);
         } else {
@@ -15115,7 +15570,7 @@ private:
                 }
                 PlayUISound();
             }
-            SaveSettingsFile();
+            MarkSettingsDirty();
             UpdateCasinoVisuals();
             return;
         }
@@ -15162,7 +15617,7 @@ private:
         casinoPendingResult_ = -1;
         // Ставки разблокированы — сгребаем фишки в банк.
         casinoSweepT_ = 0.0f;
-        SaveSettingsFile();
+        MarkSettingsDirty();
         UpdateCasinoVisuals();
     }
 
@@ -16665,7 +17120,7 @@ private:
         if (banyaSim_.ending == Banya::END_STEWARD)
             UnlockAchievement(13, "СМОТРЯЩИЙ ЗА БАНЕЙ (КОВШ И 6+ ЗАГАДОК)");
 
-        SaveSettingsFile();
+        MarkSettingsDirty();
     }
 
     void RefreshBanyaStatsTexts() {
@@ -17414,7 +17869,7 @@ private:
     void CloseArcade() {
         arcadeOpen_ = false;
         if (arcadePanel_) arcadePanel_->SetVisible(false);
-        SaveSettingsFile();
+        MarkSettingsDirty();
         if (arcadeFromMenu_) {
             ShowMainMenu(true);
         } else {
@@ -17509,7 +17964,7 @@ private:
                 arcadeSim_.rewardClaimed = true;
                 int wallet = GetMiniAppWallet(arcadeFromMenu_) + bonus;
                 SetMiniAppWallet(arcadeFromMenu_, wallet);
-                SaveSettingsFile();
+                MarkSettingsDirty();
                 PlayBanyaSound(achievementSound_, 0.85f);
             } else {
                 PlayUISound();

@@ -37,7 +37,11 @@ fi
 
 cp -rf "$ROOT/build/CoreData"/. "$STAGE/CoreData"/
 cp -rf "$ROOT/build/Data"/. "$STAGE/Data"/
-if [ -f "$ROOT/build/settings.ini" ]; then
+# В архив кладём ЭТАЛОН настроек, а не settings.ini разработчика: иначе новый
+# игрок получает чужой прогресс (достижения, кредиты) прямо из коробки.
+if [ -f "$ROOT/bin/settings.default.ini" ]; then
+    cp "$ROOT/bin/settings.default.ini" "$STAGE/settings.ini"
+elif [ -f "$ROOT/build/settings.ini" ]; then
     cp "$ROOT/build/settings.ini" "$STAGE/settings.ini"
 elif [ -f "$ROOT/bin/settings.ini" ]; then
     cp "$ROOT/bin/settings.ini" "$STAGE/settings.ini"

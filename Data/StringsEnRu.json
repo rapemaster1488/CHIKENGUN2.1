@@ -1,18 +1,42 @@
 {
-	"lang":{
-		"en":"Language: English",
-		"ru":"Язык: Русский"
-	},
-	"quit":{
-		"en":"Quit",
-		"ru":"Выйти"
-	},
-	"Press this button":{
-		"en":"Press this button",
-		"ru":"Нажмите эту кнопку"
-	},
-	"title":{
-		"en":"Title",
-		"ru":"Заголовок"
-	}
+	"menu.range":   {"ru": "Полигон",   "en": "Range",        "de": "Schießstand", "lv": "Poligons"},
+	"menu.arena":   {"ru": "Арена",     "en": "Arena",        "de": "Arena",       "lv": "Arēna"},
+	"menu.banya":   {"ru": "Баня",      "en": "Bathhouse",    "de": "Badestube",   "lv": "Pirts"},
+	"menu.casino":  {"ru": "Казино",    "en": "Casino",       "de": "Kasino",      "lv": "Kazino"},
+	"menu.arcade":  {"ru": "Мини-игры", "en": "Mini-games",   "de": "Minispiele",  "lv": "Mini spēles"},
+	"menu.settings":{"ru": "Настройки", "en": "Settings",     "de": "Einstellungen","lv": "Iestatījumi"},
+	"menu.quit":    {"ru": "ВЫХОД",     "en": "QUIT",         "de": "BEENDEN",     "lv": "IZIET"},
+	"menu.language":{"ru": "Язык",      "en": "Language",     "de": "Sprache",     "lv": "Valoda"},
+
+	"settings.title":     {"ru": "НАСТРОЙКИ", "en": "SETTINGS", "de": "EINSTELLUNGEN", "lv": "IESTATĪJUMI"},
+	"settings.graphics":  {"ru": "Пресет графики", "en": "Graphics preset", "de": "Grafik-Preset", "lv": "Grafikas profils"},
+	"settings.resolution":{"ru": "Разрешение рендера", "en": "Render resolution", "de": "Renderauflösung", "lv": "Renderēšanas izšķirtspēja"},
+	"settings.mode":      {"ru": "Режим экрана", "en": "Display mode", "de": "Anzeigemodus", "lv": "Ekrāna režīms"},
+	"settings.monitor":   {"ru": "Монитор экрана", "en": "Monitor", "de": "Monitor", "lv": "Monitors"},
+	"settings.msaa":      {"ru": "Сглаживание MSAA + FXAA", "en": "MSAA + FXAA", "de": "MSAA + FXAA", "lv": "MSAA + FXAA"},
+	"settings.shadows":   {"ru": "Карты теней", "en": "Shadow maps", "de": "Schattenkarten", "lv": "Ēnu kartes"},
+	"settings.ssao":      {"ru": "SSAO4K", "en": "SSAO4K", "de": "SSAO4K", "lv": "SSAO4K"},
+	"settings.tonemap":   {"ru": "Тонмаппинг: HDR / SDR", "en": "Tonemapping: HDR / SDR", "de": "Tonemapping: HDR / SDR", "lv": "Tone mapping: HDR / SDR"},
+	"settings.sharpen":   {"ru": "Резкость CAS", "en": "CAS sharpening", "de": "CAS-Schärfe", "lv": "CAS asums"},
+	"settings.filter":    {"ru": "Фильтрация текстур", "en": "Texture filtering", "de": "Texturfilterung", "lv": "Tekstūru filtrēšana"},
+	"settings.fps":       {"ru": "Лимит кадров / VSync", "en": "Frame limit / VSync", "de": "Bildlimit / VSync", "lv": "Kadru limits / VSync"},
+	"settings.fov":       {"ru": "Поле зрения", "en": "Field of view", "de": "Sichtfeld", "lv": "Skata lauks"},
+	"settings.mouse":     {"ru": "Чувствительность мыши", "en": "Mouse sensitivity", "de": "Mausempfindlichkeit", "lv": "Peles jutība"},
+	"settings.volume":    {"ru": "Громкость эффектов / музыки", "en": "SFX / music volume", "de": "Soundeffekt / Musik", "lv": "Skaņa / mūzika"},
+	"settings.bind.forward": {"ru": "Управление: Вперёд", "en": "Controls: Forward", "de": "Steuerung: Vorwärts", "lv": "Vadība: Uz priekšu"},
+	"settings.bind.back":    {"ru": "Управление: Назад", "en": "Controls: Back", "de": "Steuerung: Rückwärts", "lv": "Vadība: Atpakaļ"},
+	"settings.bind.left":    {"ru": "Управление: Влево", "en": "Controls: Left", "de": "Steuerung: Links", "lv": "Vadība: Pa kreisi"},
+	"settings.bind.right":   {"ru": "Управление: Вправо", "en": "Controls: Right", "de": "Steuerung: Rechts", "lv": "Vadība: Pa labi"},
+	"settings.bind.jump":    {"ru": "Управление: Прыжок", "en": "Controls: Jump", "de": "Steuerung: Springen", "lv": "Vadība: Lēciens"},
+	"settings.bind.reload":  {"ru": "Управление: Перезарядка", "en": "Controls: Reload", "de": "Steuerung: Nachladen", "lv": "Vadība: Pārlāde"},
+	"settings.done":      {"ru": "СОХРАНИТЬ И ВЫЙТИ В МЕНЮ", "en": "SAVE AND BACK TO MENU", "de": "SPEICHERN UND ZURÜCK", "lv": "SAGLABĀT UN ATGRIEZTIES"},
+	"settings.press.key": {"ru": "Нажмите клавишу…", "en": "Press a key…", "de": "Taste drücken…", "lv": "Nospiediet taustiņu…"},
+	"settings.on":        {"ru": "ВКЛ", "en": "ON", "de": "EIN", "lv": "IESL."},
+	"settings.off":       {"ru": "ВЫКЛ", "en": "OFF", "de": "AUS", "lv": "IZSL."},
+
+	"hud.paused":      {"ru": "ПАУЗА", "en": "PAUSED", "de": "PAUSE", "lv": "PAUZE"},
+	"hud.press.any":   {"ru": "НАЖМИТЕ ЛЮБУЮ КЛАВИШУ", "en": "PRESS ANY KEY", "de": "BELIEBIGE TASTE DRÜCKEN", "lv": "NOSPIEDIET JEBKURU TAUSTIŅU"},
+	"screenshot.saved": {"ru": "Скриншот сохранён", "en": "Screenshot saved", "de": "Screenshot gespeichert", "lv": "Ekrānuzņēmums saglabāts"},
+	"screenshot.error": {"ru": "Не удалось сохранить скриншот", "en": "Could not save screenshot", "de": "Screenshot nicht gespeichert", "lv": "Neizdevās saglabāt ekrānuzņēmumu"},
+	"settings.recovered": {"ru": "Настройки были повреждены и сброшены. Старый файл сохранён рядом.", "en": "Settings were corrupted and reset. The old file was kept next to it.", "de": "Einstellungen waren beschädigt und wurden zurückgesetzt. Die alte Datei wurde aufgehoben.", "lv": "Iestatījumi bija bojāti un atiestatīti. Vecā datne saglabāta blakus."}
 }

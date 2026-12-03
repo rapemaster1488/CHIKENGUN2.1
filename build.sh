@@ -242,6 +242,12 @@ if [ "$TESTS_ONLY" -eq 1 ]; then
     "$ROOT/build/test_casino_cine${EXE_EXT}"
     "$CXX" -O2 -std=c++17 -Wall -Wextra -Werror -UNDEBUG "$ROOT/tests/test_keyboard_map.cpp" -o "$ROOT/build/test_keyboard_map${EXE_EXT}"
     "$ROOT/build/test_keyboard_map${EXE_EXT}"
+    "$CXX" -O2 -std=c++17 -Wall -Wextra -Werror -UNDEBUG "$ROOT/tests/test_keybinds.cpp" -o "$ROOT/build/test_keybinds${EXE_EXT}"
+    "$ROOT/build/test_keybinds${EXE_EXT}"
+    "$CXX" -O2 -std=c++17 -Wall -Wextra -Werror -UNDEBUG "$ROOT/tests/test_gamepad.cpp" -o "$ROOT/build/test_gamepad${EXE_EXT}"
+    "$ROOT/build/test_gamepad${EXE_EXT}"
+    "$CXX" -O2 -std=c++17 -Wall -Wextra -Werror -UNDEBUG "$ROOT/tests/test_loc.cpp" -o "$ROOT/build/test_loc${EXE_EXT}"
+    "$ROOT/build/test_loc${EXE_EXT}"
     "$CXX" -O2 -std=c++17 -Wall -Wextra -Werror -UNDEBUG "$ROOT/tests/test_roulette_wheel3d.cpp" -o "$ROOT/build/test_roulette_wheel3d${EXE_EXT}"
     "$ROOT/build/test_roulette_wheel3d${EXE_EXT}"
     "$CXX" -O2 -std=c++17 -Wall -Wextra -Werror -UNDEBUG "$ROOT/tests/test_casino_table.cpp" -o "$ROOT/build/test_casino_table${EXE_EXT}"
@@ -1143,6 +1149,16 @@ do
 done
 
 rm -rf "$ROOT/build/Data/Data" "$ROOT/build/Data/CoreData" 2>/dev/null || true
+# Мёртвый контент движка: игра собрана с URHO3D_ANGELSCRIPT=0 и URHO3D_URHO2D=0,
+# то есть Scripts/ и Urho2D/ невозможно даже загрузить, а демо-модели
+# (Mutant, Kachujin, NinjaSnowWar) и музыка примера не используются в src/.
+# В поставку они не идут: это ~8 МБ в каждом архиве.
+if [ "${CHIKENGUN_KEEP_ENGINE_DEMOS:-0}" != "1" ]; then
+    rm -rf "$ROOT/build/Data/Scripts" "$ROOT/build/Data/Urho2D" \
+           "$ROOT/build/Data/Models/Mutant" "$ROOT/build/Data/Models/Kachujin" \
+           "$ROOT/build/Data/Models/NinjaSnowWar" "$ROOT/build/Data/99_Benchmark" 2>/dev/null || true
+    [ -f "$ROOT/build/Data/Music/Ninja Gods.ogg" ] && rm -f "$ROOT/build/Data/Music/Ninja Gods.ogg" || true
+fi
 find "$ROOT/build/Data" -name "*.mat" ! -path "*Materials*" -delete 2>/dev/null || true
 find "$ROOT/build/Data" "$ROOT/build/CoreData" -type f -size 0 -delete 2>/dev/null || true
 [ -f "$ROOT/bin/settings.ini" ] && [ ! -f "$ROOT/build/settings.ini" ] && cp "$ROOT/bin/settings.ini" "$ROOT/build/settings.ini" || true
