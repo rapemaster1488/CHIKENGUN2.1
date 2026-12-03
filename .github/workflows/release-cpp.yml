@@ -6,6 +6,10 @@ on:
     tags:
       - 'v*'
 
+# Публикация GitHub Release требует contents: write (для gh release create).
+permissions:
+  contents: write
+
 jobs:
   package-linux:
     name: Portable Linux x86_64
@@ -129,3 +133,42 @@ jobs:
         with:
           name: CHIKENGUN-2.5-Windows-x86_64
           path: build/release/CHIKENGUN-2.5-Windows-x86_64.zip
+
+  # Сборка трёх архивов бесполезна, если их нельзя скачать: раньше релиз только
+  # загружал артефакты в UI Actions (живут 90 дней), а шага публикации не было
+  # вообще. Теперь по тегу v* собирается настоящий Release со ссылками.
+  publish-release:
+    name: Publish GitHub Release
+    needs: [package-linux, package-macos, package-windows]
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - name: Download all portable packages
+        uses: actions/download-artifact@v4
+        with:
+          path: release-assets
+          merge-multiple: true
+
+      - name: Verify assets are present
+        run: |
+          set -euo pipefail
+          ls -l release-assets
+          # Пустой релиз хуже отсутствующего: падаем, если архивов нет.
+          test -n "$(find release-assets -name '*.tar.gz' -o -name '*.zip' | head -1)"
+
+      - name: Publish release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          # Идемпотентность: повторный запуск по тому же тегу обновляет ассеты,
+          # а не падает на «release already exists».
+          if gh release view "$TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$TAG" release-assets/* --clobber --repo "$GITHUB_REPOSITORY"
+          else
+            gh release create "$TAG" release-assets/* \
+              --repo "$GITHUB_REPOSITORY" \
+              --title "CHIKENGUN $TAG" \
+              --notes "Портативные сборки CHIKENGUN 2.5.6: Linux x86_64, macOS (Intel/Apple Silicon), Windows x86_64. Распакуйте архив и запустите MyShooter (на macOS — ChikenGun.command). Настройки и прогресс пишутся в пользовательскую папку, settings.ini из архива — эталон."
+          fi
