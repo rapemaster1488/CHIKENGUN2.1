@@ -113,7 +113,8 @@
 #include "CasinoAnim2.h"
 #include "CasinoCinematic.h"
 #include "KeyboardMap.h"
-#include "KeyBinds.h"   // переназначение управления (строки «Управление» в настройках)
+#include "KeyBinds.h"
+#include "Gamepad.h"    // геймпад: оси/курок -> намерение игрока   // переназначение управления (строки «Управление» в настройках)
 #include "RouletteWheel3D.h"
 #include "CasinoTable.h"
 // Политика качества казино: что снимать при нехватке FPS и в каком порядке.
@@ -1324,6 +1325,14 @@ private:
     Binds::Binding keyBinds_ = Binds::Defaults();
     bool awaitingKeyBind_ = false;     // ждём нажатия для строки settingsSel_
     String keyBindMessage_;            // «W уже занята: Назад» и подобное
+
+    // ── Геймпад (src/Gamepad.h) ─────────────────────────────────────────────
+    // Urho3D отдаёт оси уже в -1..1, поэтому адаптер в RawInput тривиален,
+    // а вся логика (зона, курок, присед) живёт в тестируемом модуле.
+    Pad::Intent padIntent_;
+    bool padConnected_ = false;
+    Pad::Device inputDevice_ = Pad::DEVICE_KEYBOARD_MOUSE;
+    static constexpr float PAD_AIM_SPEED = 150.0f;   // град/сек на полный наклон стика
 
     // Справка по управлению (F1). При первом старте показывается автоматически.
     SharedPtr<UIElement> helpPanel_;
@@ -6290,6 +6299,77 @@ private:
     // Обработчики событий
     // =========================================================================
     
+    // =========================================================================
+    // Геймпад. До этого модуля игра не подписывалась ни на одно событие джойстика,
+    // поэтому Steam Deck и «диванный» ПК оставались без управления.
+    // Оси читаем опросом каждый кадр: Urho3D 1.9 отдаёт их через JoystickState
+    // в диапазоне -1..1, а раскладку/зону считает тестируемый src/Gamepad.h.
+    // =========================================================================
+    void PollGamepad(float dt) {
+        auto* input = GetSubsystem<Input>();
+        padIntent_ = Pad::Intent();
+        if (!input || input->GetNumJoysticks() <= 0) {
+            padConnected_ = false;
+            return;
+        }
+        auto* joy = input->GetJoystickByIndex(0);
+        if (!joy) { padConnected_ = false; return; }
+        padConnected_ = true;
+
+        Pad::RawInput raw;
+        // Порядок осей одинаков для стандартного маппинга SDL2 (GameController):
+        // 0 — LX, 1 — LY, 2 — RX, 3 — RY, 4 — LT, 5 — RT.
+        // У «сырого» джойстика ±1 уже нормализован движком, поэтому пересчёт в
+        // SDL-диапазон не нужен: передаём через множитель 32767.
+        const auto axis = [joy](int i) -> int {
+            if (i >= joy->GetNumAxes()) return 0;
+            return (int)(joy->GetAxisPosition(i) * 32767.0f);
+        };
+        raw.lx = axis(0);
+        raw.ly = axis(1);
+        raw.rx = axis(2);
+        raw.ry = axis(3);
+        raw.lt = joy->GetNumAxes() > 4 ? axis(4) : -32768;
+        raw.rt = joy->GetNumAxes() > 5 ? axis(5) : -32768;
+
+        // Кнопки дублируют аналог там, где он не гарантирован: на части геймпадов
+        // без контроллерного маппинга триггеры приходят как кнопки.
+        const bool btnA     = joy->GetButtonDown(0);
+        const bool btnB     = joy->GetButtonDown(1);
+        const bool btnX     = joy->GetButtonDown(2);
+        const bool btnY     = joy->GetButtonDown(3);
+        const bool btnShoot = joy->GetButtonDown(5) || joy->GetButtonDown(7) || joy->GetButtonDown(9);
+        if (btnShoot && padIntent_.fire < Pad::TRIGGER_THRESHOLD) raw.rt = 32767;
+        if (btnX) raw.lt = 32767;
+        padIntent_ = Pad::Map(raw);
+
+        if (!padIntent_.active && !btnA && !btnB && !btnX && !btnY) return;
+        // Переключаем подсказки на геймпад только по реальному вводу, а не по
+        // факту подключения: игрок может держать контроллер разряженным.
+        inputDevice_ = Pad::DEVICE_GAMEPAD;
+
+        // Прицел: скорость в град/сек, чтобы не зависеть от FPS. Только в бою.
+        const bool canControl = !inMenu_ && !gameOver_ && !paused_ && !casinoOpen_ &&
+                                !arcadeOpen_ && !helpOpen_ && !armoryOpen_ &&
+                                !perkShopOpen_ && !photoMode_ && !isMouseVisible_;
+        if (!canControl) return;
+        yaw_ += padIntent_.aimX * PAD_AIM_SPEED * dt;
+        pitch_ += padIntent_.aimY * PAD_AIM_SPEED * dt;
+        pitch_ = Clamp(pitch_, -GameConstants::MAX_PITCH, GameConstants::MAX_PITCH);
+
+        // Огонь: аналоговый курок или кнопка. TryFire сам уважает fireTimer_,
+        // поэтому опрос каждый кадр не даёт автоматческого «спама» патронов.
+        if (padIntent_.fire >= Pad::TRIGGER_THRESHOLD) TryFire();
+        // Перезарядка и прыжок — по кнопкам, чтобы не занимать стики.
+        if (btnB && !weapon_.isReloading_) StartReload();
+        if (btnA) RequestJumpFromGamepad();
+    }
+
+    void RequestJumpFromGamepad() {
+        if (gameOver_ || inMenu_ || isCrouching_) return;
+        if (jumpBufferTimer_ <= 0.0f) jumpBufferTimer_ = GameConstants::JUMP_BUFFER_TIME;
+    }
+
     void HandleUpdate(StringHash eventType, VariantMap& eventData) {
         using namespace Update;
         (void)eventType;
@@ -6301,6 +6381,8 @@ private:
         // Отложенная запись прогресса: пометки ставит игровой код, файл пишем
         // пачкой, а не в момент покупки/достижения.
         FlushSettingsIfNeeded(dt);
+
+        PollGamepad(dt);
 
         // Пошаговая 4K-загрузка игры с живой отрисовкой прогресс-бара на GPU
         if (loadingScreenActive_) {
@@ -7267,6 +7349,9 @@ private:
         if (KeyHeld(input, keyBinds_.back))    dir -= forward;
         if (KeyHeld(input, keyBinds_.right))   dir += right;
         if (KeyHeld(input, keyBinds_.left))    dir -= right;
+        // Стик добавляется к клавиатуре, а не заменяет её: игрок может держать
+        // мышь и контроллер одновременно, и никто из них не «залипает».
+        dir += forward * padIntent_.moveY + right * padIntent_.moveX;
         if (dir.LengthSquared() < 0.01f) dir = forward;
         dir.Normalize();
 
@@ -7926,9 +8011,12 @@ private:
         if (KeyHeld(input, keyBinds_.back))    wishDir -= forward;
         if (KeyHeld(input, keyBinds_.right))   wishDir += right;
         if (KeyHeld(input, keyBinds_.left))    wishDir -= right;
+        // Левый стик геймпада: та же нормализация ниже, поэтому диагональ не быстрее.
+        wishDir += forward * padIntent_.moveY + right * padIntent_.moveX;
         if (wishDir.LengthSquared() > 0.0f) wishDir.Normalize();
 
-        bool wantCrouch = input->GetKeyDown(KEY_LCTRL) || input->GetKeyDown(KEY_RCTRL) || KeyHeld(input, 'c');
+        bool wantCrouch = input->GetKeyDown(KEY_LCTRL) || input->GetKeyDown(KEY_RCTRL) || KeyHeld(input, 'c') ||
+                          padIntent_.crouch;   // LT геймпада (src/Gamepad.h)
         if (!wantCrouch && isCrouching_ && HeadBlocked(feetPos)) {
             wantCrouch = true;
         }

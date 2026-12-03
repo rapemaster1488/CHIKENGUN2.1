@@ -68,6 +68,15 @@ else()
 endif()
 add_test(NAME KeyBinds COMMAND test_keybinds)
 
+# Геймпад: мёртвая зона, инверсия оси Y, аналоговый курок, разные зоны прицела.
+add_executable(test_gamepad tests/test_gamepad.cpp)
+if(MSVC)
+    target_compile_options(test_gamepad PRIVATE /O2 /W3 /EHsc /UNDEBUG)
+else()
+    target_compile_options(test_gamepad PRIVATE -O2 -Wall -Wextra -Werror -UNDEBUG)
+endif()
+add_test(NAME Gamepad COMMAND test_gamepad)
+
 # 6. Боевое ядро: сетка статики (эквивалентна линейному перебору) и реакция на попадание.
 add_executable(test_combat_core tests/test_combat_core.cpp)
 target_include_directories(test_combat_core PRIVATE src)
